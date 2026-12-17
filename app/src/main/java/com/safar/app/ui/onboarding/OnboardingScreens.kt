@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -199,16 +200,17 @@ fun RegistrationScreen(
     routesLoading: Boolean = false,
     routesError: Boolean = false,
     onRouteSelected: (Route) -> Unit = {},
-    isLoginMode: Boolean = false,
+    onRetryRoutes: () -> Unit = {},
     onLoginModeChange: (Boolean) -> Unit = {},
     onContinue: () -> Unit,
 ) {
     var attempted by remember { mutableStateOf(false) }
     val nameValid = state.name.trim().isNotEmpty()
     val phoneValid = state.phone.trim().isNotEmpty()
+    val nameRequired = role == UserRole.PASSENGER || !state.isLoginMode
     val driverFieldsValid = role == UserRole.PASSENGER ||
-        (state.vehicleIdentifier.trim().isNotEmpty() && (isLoginMode || selectedRouteId != null))
-    val formValid = nameValid && phoneValid && driverFieldsValid
+        (state.vehicleIdentifier.trim().isNotEmpty() && (state.isLoginMode || selectedRouteId != null))
+    val formValid = (!nameRequired || nameValid) && phoneValid && driverFieldsValid
 
     Column(
         modifier = Modifier
@@ -224,7 +226,9 @@ fun RegistrationScreen(
         ) {
             TopBackButton(onClick = onBack)
             Text(
-                text = if (role == UserRole.PASSENGER) {
+                text = if (state.isLoginMode) {
+                    stringResource(R.string.login_title)
+                } else if (role == UserRole.PASSENGER) {
                     stringResource(R.string.passenger_registration_title)
                 } else {
                     stringResource(R.string.driver_registration_title)
@@ -244,60 +248,24 @@ fun RegistrationScreen(
                 .padding(horizontal = 24.dp),
         ) {
             Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xFFF0F3F8))
-                    .padding(4.dp),
-            ) {
-                listOf(false to R.string.auth_mode_register, true to R.string.auth_mode_login)
-                    .forEach { (loginTab, labelRes) ->
-                        val selected = isLoginMode == loginTab
-                        Surface(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(11.dp))
-                                .clickable(enabled = !state.registrationInProgress) {
-                                    if (!selected) {
-                                        attempted = false
-                                        onLoginModeChange(loginTab)
-                                    }
-                                },
-                            color = if (selected) SafarWhite else Color.Transparent,
-                            shadowElevation = if (selected) 1.dp else 0.dp,
-                        ) {
-                            Text(
-                                text = stringResource(labelRes),
-                                modifier = Modifier.padding(vertical = 10.dp),
-                                textAlign = TextAlign.Center,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                color = if (selected) SafarNavy else MutedColor,
-                            )
-                        }
-                    }
-            }
-            Spacer(Modifier.height(14.dp))
             Text(
-                text = if (isLoginMode) {
-                    stringResource(R.string.login_subtitle)
-                } else {
-                    stringResource(R.string.registration_subtitle)
-                },
+                text = stringResource(if (state.isLoginMode) R.string.login_subtitle else R.string.registration_subtitle),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(22.dp))
 
-            RegistrationField(
-                label = stringResource(R.string.name_label),
-                value = state.name,
-                onValueChange = onNameChange,
-                isError = attempted && !nameValid,
-                errorText = stringResource(R.string.required_field_error),
-                keyboardType = KeyboardType.Text,
-            )
-            Spacer(Modifier.height(14.dp))
+            if (nameRequired) {
+                RegistrationField(
+                    label = stringResource(R.string.name_label),
+                    value = state.name,
+                    onValueChange = onNameChange,
+                    isError = attempted && !nameValid,
+                    errorText = stringResource(R.string.required_field_error),
+                    keyboardType = KeyboardType.Text,
+                )
+                Spacer(Modifier.height(14.dp))
+            }
             RegistrationField(
                 label = stringResource(R.string.phone_label),
                 value = state.phone,
@@ -318,9 +286,7 @@ fun RegistrationScreen(
                     keyboardType = KeyboardType.Text,
                 )
 
-            }
-
-            if (role == UserRole.DRIVER && !isLoginMode) {
+                if (!state.isLoginMode) {
                 Spacer(Modifier.height(14.dp))
                 var routeMenuExpanded by remember { mutableStateOf(false) }
                 val selectedRoute = driverRoutes.firstOrNull { it.id == selectedRouteId }
@@ -367,12 +333,21 @@ fun RegistrationScreen(
                     }
                 }
                 if (routesError) {
-                    Text(
-                        text = stringResource(R.string.routes_load_error),
-                        color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(start = 4.dp, top = 4.dp),
-                    )
+                    Column(modifier = Modifier.padding(start = 4.dp, top = 4.dp)) {
+                        Text(
+                            text = stringResource(R.string.routes_load_error),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        TextButton(
+                            onClick = onRetryRoutes,
+                            enabled = !routesLoading,
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                            modifier = Modifier.align(Alignment.End),
+                        ) {
+                            Text(stringResource(R.string.retry))
+                        }
+                    }
                 } else if (attempted && selectedRoute == null && !routesLoading) {
                     Text(
                         text = stringResource(R.string.required_field_error),
@@ -381,15 +356,15 @@ fun RegistrationScreen(
                         modifier = Modifier.padding(start = 4.dp, top = 4.dp),
                     )
                 }
+                }
             }
 
             Spacer(Modifier.height(26.dp))
             PrimaryButton(
-                text = when {
-                    state.registrationInProgress && isLoginMode -> stringResource(R.string.login_in_progress)
-                    state.registrationInProgress -> stringResource(R.string.registration_in_progress)
-                    isLoginMode -> stringResource(R.string.login_button)
-                    else -> stringResource(R.string.continue_button)
+                text = if (state.registrationInProgress) {
+                    stringResource(if (state.isLoginMode) R.string.login_in_progress else R.string.registration_in_progress)
+                } else {
+                    stringResource(if (state.isLoginMode) R.string.login_button else R.string.register_button)
                 },
                 enabled = !state.registrationInProgress,
                 onClick = {
@@ -398,6 +373,13 @@ fun RegistrationScreen(
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
+            TextButton(
+                onClick = { onLoginModeChange(!state.isLoginMode); attempted = false },
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !state.registrationInProgress,
+            ) {
+                Text(stringResource(if (state.isLoginMode) R.string.switch_to_registration else R.string.switch_to_login))
+            }
             if (attempted && !formValid) {
                 Spacer(Modifier.height(8.dp))
                 Text(
@@ -427,7 +409,7 @@ fun RegistrationScreen(
 @Composable
 private fun BrandLogo(modifier: Modifier = Modifier) {
     Image(
-        painter = painterResource(R.drawable.safar_logo_base),
+        painter = painterResource(R.drawable.safar_logo_app),
         contentDescription = stringResource(R.string.app_name),
         contentScale = ContentScale.Crop,
         modifier = modifier.clip(RoundedCornerShape(22.dp)),

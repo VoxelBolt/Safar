@@ -14,9 +14,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
 
 class OnboardingViewModel(application: Application) : AndroidViewModel(application) {
     private val preferences = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -53,9 +57,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             update { copy(routesLoading = true, routesError = false) }
             runCatching {
-                withContext(Dispatchers.IO) {
-                    withTimeout(BACKEND_TIMEOUT_MS) { routeRepository.getRoutes() }
-                }
+                fetchDriverRoutes()
             }
                 .map { routes ->
                     val preferredNumbers = listOf("3", "8", "15")
@@ -88,6 +90,24 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    private suspend fun fetchDriverRoutes(): List<Route> = withContext(Dispatchers.IO) {
+        var lastError: Exception? = null
+        repeat(ROUTE_LOAD_ATTEMPTS) { attempt ->
+            try {
+                val routes = withTimeoutOrNull(ROUTE_LOAD_TIMEOUT_MS) {
+                    routeRepository.getRoutes()
+                } ?: throw IOException("Loading routes timed out.")
+                return@withContext routes
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                lastError = error
+                if (attempt < ROUTE_LOAD_ATTEMPTS - 1) delay(ROUTE_RETRY_DELAY_MS)
+            }
+        }
+        throw lastError ?: IOException("Could not load routes.")
+    }
+
     fun setSelectedRoute(routeId: String) = update { copy(selectedRouteId = routeId) }
 
     fun setName(value: String) = update { copy(name = value) }
@@ -96,8 +116,12 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
 
     fun setVehicleIdentifier(value: String) = update { copy(vehicleIdentifier = value) }
 
-    fun setLoginMode(value: Boolean) = update {
-        copy(isLoginMode = value, registrationError = false, registrationErrorMessage = null)
+    fun setLoginMode(enabled: Boolean) = update {
+        copy(
+            isLoginMode = enabled,
+            registrationError = false,
+            registrationErrorMessage = null,
+        )
     }
 
     fun completeOnboarding() {
@@ -105,7 +129,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         if (current.role == null || current.registrationInProgress) return
 
         val validationError = when {
-            current.name.trim().isEmpty() -> "Введите имя."
+            current.role == UserRole.PASSENGER && current.name.trim().isEmpty() -> "Введите имя."
+            current.role == UserRole.DRIVER && !current.isLoginMode && current.name.trim().isEmpty() -> "Введите имя."
             current.phone.trim().isEmpty() -> "Введите номер телефона."
             current.role == UserRole.DRIVER && current.vehicleIdentifier.trim().isEmpty() ->
                 "Введите номер транспорта."
@@ -147,41 +172,32 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             val result = runCatching {
                 withContext(Dispatchers.IO) {
                     withTimeout(BACKEND_TIMEOUT_MS) {
-                        val name = current.name.trim()
-                        val phone = current.phone.trim()
-                        val vehicle = current.vehicleIdentifier.trim()
-                        val action: suspend () -> Any = {
-                            when (current.role) {
-                                UserRole.PASSENGER -> if (current.isLoginMode) {
-                                    registrationRepository.loginPassenger(name = name, phone = phone)
-                                } else {
-                                    registrationRepository.registerPassenger(name = name, phone = phone)
-                                }
-                                UserRole.DRIVER -> if (current.isLoginMode) {
+                        when (current.role) {
+                            UserRole.PASSENGER -> if (current.isLoginMode) {
+                                registrationRepository.loginPassenger(
+                                    name = current.name.trim(),
+                                    phone = current.phone.trim(),
+                                )
+                            } else registrationRepository.registerPassenger(
+                                name = current.name.trim(),
+                                phone = current.phone.trim(),
+                            )
+                            UserRole.DRIVER -> {
+                                if (current.isLoginMode) {
                                     driverRepository.loginDriver(
-                                        name = name,
-                                        phone = phone,
-                                        vehicleIdentifier = vehicle,
+                                        phone = current.phone.trim(),
+                                        vehicleIdentifier = current.vehicleIdentifier.trim(),
                                     )
                                 } else {
+                                    val routeId = requireNotNull(current.selectedRouteId)
                                     driverRepository.registerDriver(
-                                        name = name,
-                                        phone = phone,
-                                        vehicleIdentifier = vehicle,
-                                        routeId = requireNotNull(current.selectedRouteId),
+                                        name = current.name.trim(),
+                                        phone = current.phone.trim(),
+                                        vehicleIdentifier = current.vehicleIdentifier.trim(),
+                                        routeId = routeId,
                                     )
                                 }
                             }
-                        }
-                        try {
-                            action()
-                        } catch (error: Throwable) {
-                            // The anonymous session on this device already owns another
-                            // profile: start a fresh session and try exactly once more.
-                            if (!errorChain(error).contains("safar_session_has_profile")) throw error
-                            AppContainer.userRepository.signOut()
-                            registrationRepository.ensureAnonymousSession()
-                            action()
                         }
                     }
                 }
@@ -211,50 +227,58 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    private fun errorChain(error: Throwable): String =
-        generateSequence(error) { it.cause }
+    private fun registrationErrorMessage(error: Throwable): String {
+        val chain = generateSequence(error) { it.cause }
             .take(6)
             .mapNotNull { it.message }
             .joinToString(" ")
             .lowercase()
 
-    private fun registrationErrorMessage(error: Throwable): String {
-        val chain = errorChain(error)
-        val mismatch = Regex("safar_login_mismatch:([a-z,]+)").find(chain)?.groupValues?.get(1)
-        if (mismatch != null) {
-            val fields = mismatch.split(',').mapNotNull { field ->
-                when (field.trim()) {
-                    "name" -> "имя"
-                    "phone" -> "номер телефона"
-                    "vehicle" -> "номер транспорта"
-                    else -> null
-                }
-            }
-            if (fields.isNotEmpty()) return "Неверно указано: ${fields.joinToString(", ")}."
-        }
-
         return when {
-            "safar_phone_taken" in chain ->
-                "Этот номер телефона уже зарегистрирован. Если это ваш аккаунт — выберите «Вход»."
-            "safar_vehicle_taken" in chain ->
-                "Этот номер транспорта уже зарегистрирован другим водителем."
-            "safar_login_not_found" in chain ->
-                "Аккаунт с такими данными не найден. Проверьте номер телефона или зарегистрируйтесь."
+            "safar_login_mismatch:name,vehicle" in chain ->
+                "Имя и номер транспорта не совпадают с профилем."
+            "safar_login_mismatch:name,phone" in chain ->
+                "Имя и номер телефона не совпадают с профилем."
+            "safar_login_mismatch:name" in chain ->
+                "Имя не совпадает с зарегистрированным профилем."
+            "safar_login_mismatch:phone" in chain ->
+                "Номер телефона не совпадает с зарегистрированным профилем."
+            "safar_login_mismatch:vehicle" in chain ->
+                "Номер транспорта не совпадает с зарегистрированным профилем."
             "safar_login_role_mismatch" in chain ->
-                if (_state.value.role == UserRole.DRIVER) {
-                    "Этот номер зарегистрирован как пассажир. Войдите через интерфейс пассажира."
-                } else {
-                    "Этот номер зарегистрирован как водитель. Войдите через интерфейс водителя."
-                }
+                "Выберите тип профиля, в котором вы регистрировались."
+            "safar_login_not_found" in chain ->
+                "Профиль с такими данными не найден. Проверьте введённые данные или зарегистрируйтесь."
+            "safar_phone_taken" in chain ->
+                "Аккаунт с этим номером телефона уже существует. Переключитесь на «Войти» и укажите данные аккаунта."
+            "safar_vehicle_taken" in chain ->
+                "Аккаунт с этим номером транспорта уже существует. Переключитесь на «Войти» и укажите данные аккаунта."
+            "safar_profile_exists" in chain ->
+                "Такой аккаунт уже существует. Переключитесь на «Войти» и введите данные профиля."
             "safar_session_has_profile" in chain ->
-                "Не удалось начать новую сессию. Попробуйте ещё раз."
-            "could not find the function" in chain || "pgrst202" in chain ->
-                "Сервер ещё не обновлён. Обратитесь к команде Safar."
+                "На этом устройстве уже открыт другой профиль. Выйдите из него и повторите вход."
+            "vehicle number does not match" in chain ->
+                "Номер транспорта не совпадает с зарегистрированным профилем."
+            "name does not match" in chain ->
+                "Имя не совпадает с зарегистрированным профилем."
+            "phone does not match" in chain ->
+                "Номер телефона не совпадает с зарегистрированным профилем."
+            "phone number does not match" in chain ->
+                "Номер телефона не совпадает с зарегистрированным профилем."
+            "route does not match" in chain ->
+                "Маршрут не совпадает с зарегистрированным профилем."
+            "account role does not match" in chain ->
+                "Выберите ветку приложения, в которой зарегистрирован профиль."
             "user role is already passenger" in chain ->
                 "Эта сессия уже зарегистрирована как пассажир. Для регистрации водителем нужно изменить роль аккаунта."
             "users_phone_unique" in chain ||
                 ("duplicate key value violates unique constraint" in chain && "phone" in chain) ->
                 "Этот номер телефона уже зарегистрирован. Используйте другой номер."
+            "phone matches multiple profiles" in chain ||
+                "vehicle matches multiple profiles" in chain ->
+                "Данные совпали с несколькими профилями. Проверьте номер телефона и транспорта."
+            "current session already belongs to another profile" in chain ->
+                "В этой сессии уже открыт другой профиль. Выйдите и попробуйте снова."
             "route must be selected" in chain ->
                 "Выберите номер маршрута."
             "vehicle is already assigned" in chain ->
@@ -265,15 +289,23 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 "authenticated user does not exist" in chain ||
                 ("session" in chain && ("expired" in chain || "invalid" in chain)) ->
                 "Не удалось подтвердить сессию. Попробуйте ещё раз."
+            "pgrst202" in chain || "could not find the function" in chain ||
+                "schema cache" in chain ->
+                "На сервере не найдена процедура входа. Обновите миграции Safar и повторите попытку."
             "timeout" in chain || "timed out" in chain ->
                 "Сервер отвечает слишком долго. Проверьте интернет и попробуйте ещё раз."
             "unknownhost" in chain || "unable to resolve host" in chain ||
-                "no address associated with hostname" in chain ->
+                "no address associated with hostname" in chain || "failed to connect" in chain ||
+                "network is unreachable" in chain ->
                 "Нет соединения с сервером. Проверьте интернет."
             "permission denied" in chain || "row-level security" in chain ->
                 "Сервер отклонил запрос. Проверьте настройки доступа Safar."
             else ->
-                "Не удалось зарегистрироваться. Проверьте интернет и попробуйте ещё раз."
+                if (_state.value.isLoginMode) {
+                    "Не удалось выполнить вход. Проверьте данные и доступность сервера Safar."
+                } else {
+                    "Не удалось завершить регистрацию. Проверьте доступность сервера Safar."
+                }
         }
     }
 
@@ -362,5 +394,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         const val KEY_STATE_VERSION = "onboarding_state_version"
         const val ONBOARDING_STATE_VERSION = 1
         const val BACKEND_TIMEOUT_MS = 20_000L
+        const val ROUTE_LOAD_TIMEOUT_MS = 11_000L
+        const val ROUTE_LOAD_ATTEMPTS = 2
+        const val ROUTE_RETRY_DELAY_MS = 700L
     }
 }

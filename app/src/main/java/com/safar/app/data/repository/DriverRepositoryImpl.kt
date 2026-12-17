@@ -21,10 +21,9 @@ class DriverRepositoryImpl(
     ): DriverApplication = api.registerDriver(name, phone, vehicleIdentifier, routeId)
 
     override suspend fun loginDriver(
-        name: String,
         phone: String,
         vehicleIdentifier: String,
-    ): User = api.loginDriver(name, phone, vehicleIdentifier)
+    ): User = api.loginDriver(phone, vehicleIdentifier)
 
     override suspend fun assignRoute(routeId: String): Driver = api.assignDriverRoute(routeId)
 }

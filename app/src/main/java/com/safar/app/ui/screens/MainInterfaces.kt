@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
@@ -32,6 +34,8 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -94,9 +98,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.safar.app.R
 import com.safar.app.data.location.AndroidLocationProvider
+import com.safar.app.data.location.GpsDiagnosticLog
 import com.safar.app.data.location.DriverLocationService
+import com.safar.app.data.location.LocationSample
 import com.safar.app.domain.model.GeoPoint
-import kotlin.math.roundToInt
 import com.safar.app.domain.model.PassengerLocation
 import com.safar.app.domain.model.Route
 import com.safar.app.domain.model.UserRole
@@ -106,7 +111,6 @@ import com.safar.app.domain.model.WorkSessionStatus
 import com.safar.app.domain.model.WorkSessionTimer
 import com.safar.app.ui.onboarding.OnboardingState
 import com.safar.app.ui.theme.LocalSafarDarkMode
-import com.safar.app.ui.theme.LocalSetSafarDarkMode
 import com.safar.app.ui.theme.SafarBlue
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
@@ -125,6 +129,7 @@ fun PassengerMainScreen(state: OnboardingState, onLanguageSelected: (String) -> 
     var tab by remember { mutableStateOf(PassengerTab.MAP) }
     val mapViewModel: PassengerMapViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
     val favoriteViewModel: FavoriteViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
+    val favoriteUi by favoriteViewModel.uiState.collectAsState()
     val lifecycleOwner = LocalLifecycleOwner.current
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -141,12 +146,17 @@ fun PassengerMainScreen(state: OnboardingState, onLanguageSelected: (String) -> 
         favoriteViewModel.load()
     }
 
-    androidx.compose.runtime.DisposableEffect(lifecycleOwner, mapViewModel) {
+    LaunchedEffect(tab, mapViewModel) {
+        if (tab == PassengerTab.MAP) mapViewModel.refreshSelectedRoute()
+    }
+
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner, mapViewModel, tab) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 // Location permission can change in Android Settings while the
                 // map remains in the back stack. Reconcile the GPS stream on return.
                 mapViewModel.refreshLocationPermissionState()
+                if (tab == PassengerTab.MAP) mapViewModel.refreshSelectedRoute()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -156,7 +166,7 @@ fun PassengerMainScreen(state: OnboardingState, onLanguageSelected: (String) -> 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         bottomBar = {
-            SafarBottomBar(
+            PassengerBottomBar(
                 selected = tab.ordinal,
                 labels = listOf(
                     stringResource(R.string.nav_map),
@@ -171,8 +181,8 @@ fun PassengerMainScreen(state: OnboardingState, onLanguageSelected: (String) -> 
         when (tab) {
             PassengerTab.MAP -> PassengerMapScreen(
                 viewModel = mapViewModel,
-                isFavorite = { vehicleId -> favoriteViewModel.isFavorite(vehicleId) },
-                onToggleFavorite = { vehicle -> favoriteViewModel.toggle(vehicle) },
+                isFavorite = { vehicleId -> vehicleId in favoriteUi.favoriteIds },
+                onToggleFavorite = favoriteViewModel::toggle,
                 onRequestLocationPermission = {
                     permissionLauncher.launch(
                         arrayOf(
@@ -183,7 +193,17 @@ fun PassengerMainScreen(state: OnboardingState, onLanguageSelected: (String) -> 
                 },
                 modifier = Modifier.padding(padding),
             )
-            PassengerTab.FAVORITES -> PassengerFavoritesRealScreen(viewModel = favoriteViewModel, modifier = Modifier.padding(padding))
+            PassengerTab.FAVORITES -> PassengerFavoritesRealScreen(
+                viewModel = favoriteViewModel,
+                onVehicleSelected = { vehicle ->
+                    val route = mapViewModel.uiState.value.routes.firstOrNull { it.id == vehicle.routeId }
+                    if (route != null && vehicle.active && vehicle.currentLocation != null) {
+                        mapViewModel.selectFavoriteVehicle(route, vehicle)
+                        tab = PassengerTab.MAP
+                    }
+                },
+                modifier = Modifier.padding(padding),
+            )
             PassengerTab.PROFILE -> PassengerProfileRealScreen(
                 isDriver = false,
                 currentLanguageTag = state.languageTag,
@@ -198,6 +218,65 @@ fun PassengerMainScreen(state: OnboardingState, onLanguageSelected: (String) -> 
 private enum class PassengerTab { MAP, FAVORITES, PROFILE }
 
 @Composable
+private fun PassengerBottomBar(
+    selected: Int,
+    labels: List<String>,
+    glyphs: List<Glyph>,
+    onSelected: (Int) -> Unit,
+) {
+    val darkMode = LocalSafarDarkMode.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface)
+            .windowInsetsPadding(WindowInsets.navigationBars),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().height(64.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            labels.forEachIndexed { index, label ->
+                val isSelected = selected == index
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(52.dp)
+                            .height(28.dp)
+                            .background(
+                                color = if (isSelected) {
+                                    if (darkMode) Color(0xFF29364A) else SoftBlue
+                                } else Color.Transparent,
+                                shape = RoundedCornerShape(12.dp),
+                            )
+                            .clickable { onSelected(index) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        SafarGlyph(
+                            glyphs[index],
+                            if (isSelected) MaterialTheme.colorScheme.primary else Color(0xFF8B98AD),
+                            20.dp,
+                        )
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = label,
+                        color = if (isSelected) MaterialTheme.colorScheme.primary else Color(0xFF8B98AD),
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun PassengerMapScreen(
     viewModel: PassengerMapViewModel,
     isFavorite: (String) -> Boolean,
@@ -207,329 +286,368 @@ private fun PassengerMapScreen(
 ) {
     val ui by viewModel.uiState.collectAsState()
     var pickerOpen by remember { mutableStateOf(false) }
-    // Vehicle whose info card is open after tapping its icon on the map.
-    var selectedVehicleId by remember { mutableStateOf<String?>(null) }
+    var mapGestureActive by remember { mutableStateOf(false) }
+    var selectedMapVehicle by remember { mutableStateOf<Vehicle?>(null) }
 
     // Keep the native MapLibre view composed while route search is open.
     // Disposing and immediately recreating MapView on every route selection can
     // race its native renderer/style lifecycle and leave a blank map until the
     // user triggers another recomposition by changing tabs or selecting again.
-    val selectedVehicle = selectedVehicleId?.let { id -> ui.activeVehicles.firstOrNull { it.id == id } }
-    if (selectedVehicleId != null && selectedVehicle == null) {
-        // The vehicle went offline while its card was open.
-        selectedVehicleId = null
-    }
-    if (selectedVehicle != null) {
-        VehicleInfoDialog(
-            vehicle = selectedVehicle,
-            routeNumber = ui.selectedRoute?.number,
-            passengerPoint = ui.passengerLocation,
-            isFavorite = isFavorite(selectedVehicle.id),
-            onToggleFavorite = { onToggleFavorite(selectedVehicle) },
-            onDismiss = { selectedVehicleId = null },
-        )
-    }
-
     Box(modifier = modifier.fillMaxSize()) {
-    Column(modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-        ) {
-            PassengerMapView(
-                route = ui.selectedRoute,
-                passengerLocation = ui.passengerLocation,
-                locationAccuracyMeters = ui.passengerLocationAccuracyMeters,
-                headingDegrees = ui.headingDegrees,
-                locationPermissionGranted = !ui.locationPermissionRequired,
-                locateRequestId = ui.locateRequestId,
-                onLocateUser = viewModel::refreshPassengerLocation,
-                onMapCenterChanged = viewModel::onMapCenterChanged,
-                nearestVehicle = ui.nearestVehicle?.let { vehicle ->
-                    vehicle.currentLocation?.let { location -> vehicle to location }
-                },
-                nearestVehicleRequestId = ui.nearestVehicleRequestId,
-                vehicleLocations = ui.activeVehicles.mapNotNull { vehicle ->
-                    vehicle.currentLocation?.let { vehicle to it }
-                },
-                passengerLocations = emptyList(),
-                routeOpacity = 0.78f,
-                boardedVehicleId = ui.boardedVehicleId,
-                onVehicleClick = { vehicleId -> selectedVehicleId = vehicleId },
-                modifier = Modifier.fillMaxSize(),
-            )
-
-            val boardedVehicle = ui.boardedVehicleId?.let { id -> ui.activeVehicles.firstOrNull { it.id == id } }
-            if (boardedVehicle != null) {
-                Surface(
-                    onClick = { selectedVehicleId = boardedVehicle.id },
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 76.dp, start = 16.dp, end = 16.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    color = SafarBlue,
-                    shadowElevation = 4.dp,
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                        Text(
-                            stringResource(R.string.in_vehicle_title),
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            stringResource(R.string.in_vehicle_subtitle, boardedVehicle.identifier),
-                            color = Color.White,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                }
-            }
-
-            val passengerDarkMode = LocalSafarDarkMode.current
-            val setPassengerDarkMode = LocalSetSafarDarkMode.current
-            Row(
+        Column(modifier = Modifier.fillMaxSize()) {
+            Box(
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .weight(1f),
             ) {
-                Surface(
-                    modifier = Modifier.weight(1f).clickable { pickerOpen = true },
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    shadowElevation = 5.dp,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 13.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        SafarGlyph(Glyph.SEARCH, MaterialTheme.colorScheme.onSurface, 22.dp)
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = ui.selectedRoute?.let { stringResource(R.string.selected_route_label, it.number) }
-                                ?: stringResource(R.string.route_search_hint),
-                            color = if (ui.selectedRoute == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (ui.loadingRoutes) {
-                            Text("…", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        } else {
-                            SafarGlyph(Glyph.CHEVRON, SafarBlue, 22.dp)
-                        }
-                    }
-                }
-                Surface(
-                    onClick = { setPassengerDarkMode(!passengerDarkMode) },
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    shadowElevation = 5.dp,
-                ) {
-                    Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
-                        SafarGlyph(if (passengerDarkMode) Glyph.SUN else Glyph.MOON, MaterialTheme.colorScheme.primary, 24.dp)
-                    }
-                }
-            }
+                PassengerMapView(
+                    route = ui.selectedRoute,
+                    passengerLocation = ui.passengerLocation,
+                    locationAccuracyMeters = ui.passengerLocationAccuracyMeters,
+                    locationDeviceType = "passenger",
+                    locationRawSampleId = ui.passengerLocationRawSampleId,
+                    locationFilterDecisionId = ui.passengerLocationFilterDecisionId,
+                    locationFilterInstanceId = ui.passengerLocationFilterInstanceId,
+                    locationFilterKind = ui.passengerLocationFilterKind,
+                    locationCoordinateSourceSampleId = ui.passengerLocationCoordinateSourceSampleId,
+                    headingDegrees = ui.headingDegrees,
+                    locationPermissionGranted = !ui.locationPermissionRequired,
+                    locateRequestId = ui.locateRequestId,
+                    onLocateUser = viewModel::refreshPassengerLocation,
+                    locateControlSymbol = "arrow",
+                    onMapCenterChanged = viewModel::onMapCenterChanged,
+                    onManualMapGesture = { mapGestureActive = it },
+                    nearestVehicle = ui.nearestVehicle?.let { vehicle ->
+                        vehicle.currentLocation?.let { location -> vehicle to location }
+                    },
+                    nearestVehicleRequestId = ui.nearestVehicleRequestId,
+                    vehicleLocations = ui.activeVehicles.mapNotNull { vehicle ->
+                        vehicle.currentLocation?.let { vehicle to it }
+                    },
+                    onVehicleClick = { selectedMapVehicle = it },
+                    boardedVehicleId = ui.boardedVehicleId,
+                    passengerLocations = emptyList(),
+                    routeOpacity = 0.78f,
+                    modifier = Modifier.fillMaxSize(),
+                )
 
-            if (ui.locationPermissionRequired) {
-                Surface(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(start = 16.dp, top = 76.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    shadowElevation = 3.dp,
-                ) {
-                    Row(
+                if (ui.locationPermissionRequired) {
+                    Surface(
                         modifier = Modifier
-                            .clickable { onRequestLocationPermission() }
-                            .padding(horizontal = 12.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            .align(Alignment.TopStart)
+                            .padding(start = 16.dp, top = 76.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 3.dp,
                     ) {
-                        SafarGlyph(Glyph.PIN, MaterialTheme.colorScheme.onSurfaceVariant, 20.dp)
-                        Spacer(Modifier.width(7.dp))
-                        Text(
-                            stringResource(R.string.location_permission_needed),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
-                }
-            }
-
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .padding(12.dp),
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surface,
-                shadowElevation = 9.dp,
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Surface(shape = RoundedCornerShape(13.dp), color = if (LocalSafarDarkMode.current) Color(0xFF25354B) else SoftBlue) {
-                            Box(Modifier.size(46.dp), contentAlignment = Alignment.Center) {
-                                SafarGlyph(Glyph.BUS, SafarBlue, 25.dp)
-                            }
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            modifier = Modifier
+                                .clickable { onRequestLocationPermission() }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SafarGlyph(Glyph.PIN, MaterialTheme.colorScheme.onSurfaceVariant, 20.dp)
+                            Spacer(Modifier.width(7.dp))
                             Text(
-                                text = ui.selectedRoute?.let { stringResource(R.string.selected_route_label, it.number) }
-                                    ?: stringResource(R.string.no_route_selected),
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
+                                stringResource(R.string.location_permission_needed),
+                                style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
-                            Text(
-                                text = ui.selectedRoute?.let { it.number } ?: stringResource(R.string.route_search_hint),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
                         }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            // Prefer the real passenger GPS position. If Android has no fix,
-                            // use the actual map center that the user is looking at.
+                    }
+                }
+                if (!mapGestureActive) {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                            .height(180.dp),
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 9.dp,
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth().wrapContentHeight().padding(horizontal = 8.dp, vertical = 4.dp)) {
+                            val selectedRoute = ui.selectedRoute
+                            val activeVehicle = if (selectedRoute != null) {
+                                ui.activeVehicles.firstOrNull { it.id == ui.boardedVehicleId && it.active }
+                                    ?: ui.nearestVehicle?.takeIf { it.active && it.currentLocation != null }
+                                    ?: ui.activeVehicles.firstOrNull { it.active && it.currentLocation != null }
+                            } else {
+                                null
+                            }
                             val referencePoint = ui.passengerLocation ?: ui.mapCenterLocation
                             val etaCandidates = (ui.activeVehicles + listOfNotNull(ui.nearestVehicle))
                                 .distinctBy { it.id }
-                                .filter { it.currentLocation != null }
-                            val calculatedNearest = referencePoint?.let { passenger ->
-                                NearestVehicleCalculator.findNearest(passenger, etaCandidates)
+                                .filter { it.active && it.currentLocation != null }
+                            val etaMinutes = referencePoint?.let {
+                                NearestVehicleCalculator.findNearest(it, etaCandidates)?.etaMinutes
                             }
-                            val etaMinutes = calculatedNearest?.etaMinutes
                                 ?: ui.nearestVehicleEtaMinutes
                                 ?: ui.nearestVehicleDistanceMeters?.let(NearestVehicleCalculator::etaMinutes)
 
-                            Surface(
-                                onClick = { viewModel.showNearestVehicleOnMap() },
-                                enabled = !ui.findingNearestVehicle,
-                                modifier = Modifier.size(46.dp),
-                                shape = CircleShape,
-                                color = if (LocalSafarDarkMode.current) Color(0xFF25354B) else SoftBlue,
+                            Row(
+                                modifier = Modifier.fillMaxWidth().height(56.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    SafarGlyph(Glyph.LOCATE, SafarBlue, 23.dp)
-                                }
-                            }
-
-                            val favoriteVehicle = activeVehicleForFavorite(ui.activeVehicles, ui.nearestVehicle)
-                            if (favoriteVehicle != null) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                ) {
+                                if (selectedRoute == null) {
                                     Surface(
                                         modifier = Modifier
-                                            .size(46.dp)
-                                            .clickable {
-                                                onToggleFavorite(favoriteVehicle)
-                                            },
-                                        shape = CircleShape,
-                                        color = if (LocalSafarDarkMode.current) Color(0xFF25354B) else SoftBlue,
+                                            .weight(1f)
+                                            .height(56.dp)
+                                            .clickable { pickerOpen = true },
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = MaterialTheme.colorScheme.surface,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (LocalSafarDarkMode.current) Color(0xFF343B48) else Color(0xFFE5EAF1),
+                                        ),
                                     ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            SafarGlyph(
-                                                if (isFavorite(favoriteVehicle.id)) Glyph.STAR_FILLED else Glyph.STAR,
-                                                SafarBlue,
-                                                23.dp,
-                                            )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Surface(
+                                                shape = CircleShape,
+                                                color = if (LocalSafarDarkMode.current) Color(0xFF25354B) else SoftBlue,
+                                            ) {
+                                                Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                                                    SafarGlyph(Glyph.SEARCH, SafarBlue, 19.dp)
+                                                }
+                                            }
+                                            Spacer(Modifier.width(10.dp))
+                                            Column(Modifier.weight(1f).widthIn(min = 0.dp)) {
+                                                Text(
+                                                    "Поиск маршрута",
+                                                    style = MaterialTheme.typography.titleSmall.copy(fontSize = 12.sp),
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                )
+                                                Text(
+                                                    stringResource(R.string.no_route_selected),
+                                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                            if (ui.loadingRoutes) Text("…", color = SafarBlue)
+                                            else SafarGlyph(Glyph.CHEVRON, SafarBlue, 21.dp)
                                         }
                                     }
+                                } else {
+                                    Surface(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(56.dp)
+                                            .clickable { pickerOpen = true },
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.surface,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (LocalSafarDarkMode.current) Color(0xFF343B48) else Color(0xFFE5EAF1),
+                                        ),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Surface(
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = if (LocalSafarDarkMode.current) Color(0xFF25354B) else SoftBlue,
+                                            ) {
+                                                Box(Modifier.size(38.dp), contentAlignment = Alignment.Center) {
+                                                    SafarGlyph(Glyph.BUS, SafarBlue, 20.dp)
+                                                }
+                                            }
+                                            Spacer(Modifier.width(8.dp))
+                                            Column(Modifier.weight(1f).widthIn(min = 0.dp)) {
+                                                Text(
+                                                    stringResource(R.string.selected_route_label, selectedRoute.number),
+                                                    style = MaterialTheme.typography.titleMedium.copy(fontSize = 13.sp),
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                )
+                                                Text(
+                                                    stringResource(R.string.active_vehicles_count, ui.activeVehicles.size),
+                                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                            if (activeVehicle == null) {
+                                                SafarGlyph(Glyph.CHEVRON, Muted, 20.dp)
+                                            } else {
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Surface(
+                                                        onClick = { onToggleFavorite(activeVehicle) },
+                                                        modifier = Modifier.size(36.dp),
+                                                        shape = CircleShape,
+                                                        color = if (LocalSafarDarkMode.current) Color(0xFF25354B) else SoftBlue,
+                                                    ) {
+                                                        Box(contentAlignment = Alignment.Center) {
+                                                            SafarGlyph(
+                                                                if (isFavorite(activeVehicle.id)) Glyph.STAR_FILLED else Glyph.STAR,
+                                                                SafarBlue,
+                                                                18.dp,
+                                                            )
+                                                        }
+                                                    }
+                                                    if (ui.boardedVehicleId == null) {
+                                                        Surface(
+                                                            onClick = viewModel::showNearestVehicleOnMap,
+                                                            enabled = !ui.findingNearestVehicle,
+                                                            modifier = Modifier.size(36.dp),
+                                                            shape = CircleShape,
+                                                            color = if (LocalSafarDarkMode.current) Color(0xFF25354B) else SoftBlue,
+                                                        ) {
+                                                            Box(contentAlignment = Alignment.Center) {
+                                                                SafarGlyph(Glyph.LOCATE, SafarBlue, 18.dp)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
 
+                            Spacer(Modifier.height(6.dp))
+                            HorizontalDivider(color = Color(0xFFF0F2F5), thickness = 0.75.dp)
+                            Spacer(Modifier.height(6.dp))
+                            if (ui.boardedVehicleId != null) {
+                                Box(
+                                    modifier = Modifier.fillMaxWidth().height(54.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        "Приятной поездки",
+                                        color = SafarBlue,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = MaterialTheme.typography.titleMedium,
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = stringResource(R.string.nearest_transport),
+                                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 11.sp),
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 8.dp).height(16.dp),
+                                )
+                                Spacer(Modifier.height(4.dp))
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().height(40.dp).padding(horizontal = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (activeVehicle != null && selectedRoute != null) {
+                                    Surface(shape = CircleShape, color = Success) {
+                                        Box(Modifier.size(9.dp))
+                                    }
+                                    Spacer(Modifier.width(7.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = SafarBlue,
+                                    ) {
+                                        Text(
+                                            activeVehicle.identifier,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            style = MaterialTheme.typography.titleSmall.copy(fontSize = 12.sp),
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    } else if (activeVehicle == null) {
+                                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceVariant) {
+                                        Box(Modifier.size(9.dp))
+                                    }
+                                    Spacer(Modifier.width(8.dp))
+                                    Column(modifier = Modifier.weight(1f).widthIn(min = 0.dp).padding(vertical = 4.dp)) {
+                                        Text(
+                                            stringResource(R.string.no_active_transport),
+                                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 11.sp),
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                        )
+                                        Text(
+                                            stringResource(R.string.no_active_transport_detail),
+                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                        )
+                                    }
+                                    } else {
+                                        Spacer(Modifier.weight(1f))
+                                    }
+                                }
+                                if (activeVehicle != null && selectedRoute != null) {
+                                Spacer(Modifier.height(6.dp))
+                                Row(
+                                    Modifier.fillMaxWidth().height(22.dp).padding(horizontal = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        "Приблизительное время прибытия",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+                                        color = SafarBlue,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                    )
+                                    Text(
+                                        if (ui.findingNearestVehicle) "…"
+                                        else etaMinutes?.let { stringResource(R.string.nearest_vehicle_eta, it) } ?: "—",
+                                        color = SafarBlue,
+                                        fontWeight = FontWeight.Bold,
+                                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp),
+                                        textAlign = TextAlign.End,
+                                        maxLines = 1,
+                                    )
+                                }
+                                } else {
+                                // Reserve the same footer slot in all three panel states
+                                // so the panel content keeps a consistent vertical rhythm.
+                                    Spacer(Modifier.height(28.dp))
                                 }
                             }
                         }
-                    }
-                    Spacer(Modifier.height(14.dp))
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        text = stringResource(R.string.nearest_transport),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Spacer(Modifier.height(8.dp))
-
-                    // ETA is displayed beside the nearest transport row.
-                    // Calculate it from the same passenger point and vehicle list
-                    // used by the nearest-vehicle action, with the ViewModel value
-                    // as a fallback while the next location update is arriving.
-                    val referencePoint = ui.passengerLocation ?: ui.mapCenterLocation
-                    val etaCandidates = (ui.activeVehicles + listOfNotNull(ui.nearestVehicle))
-                        .distinctBy { it.id }
-                        .filter { it.currentLocation != null }
-                    val calculatedNearest = referencePoint?.let { passenger ->
-                        NearestVehicleCalculator.findNearest(passenger, etaCandidates)
-                    }
-                    val etaMinutes = calculatedNearest?.etaMinutes
-                        ?: ui.nearestVehicleEtaMinutes
-                        ?: ui.nearestVehicleDistanceMeters?.let(NearestVehicleCalculator::etaMinutes)
-
-                    val activeVehicle = ui.nearestVehicle ?: ui.activeVehicles.firstOrNull()
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = if (activeVehicle != null) { if (LocalSafarDarkMode.current) Color(0xFF203B30) else SuccessSoft } else MaterialTheme.colorScheme.surfaceVariant,
-                        ) { Box(Modifier.size(10.dp)) }
-                        Spacer(Modifier.width(8.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = activeVehicle?.identifier ?: stringResource(R.string.no_active_transport),
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            if (activeVehicle != null) {
-                                Text(
-                                    stringResource(R.string.active_vehicles_count, ui.activeVehicles.size),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            } else {
-                                Text(
-                                    stringResource(R.string.no_active_transport_detail),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-
-                        Text(
-                            text = if (ui.findingNearestVehicle) {
-                                "…"
-                            } else {
-                                etaMinutes?.let {
-                                    stringResource(R.string.nearest_vehicle_eta, it)
-                                } ?: "—"
-                            },
-                            color = SafarBlue,
-                            fontWeight = FontWeight.Bold,
-                            style = MaterialTheme.typography.titleSmall,
-                            textAlign = TextAlign.End,
-                            maxLines = 1,
-                        )
                     }
                 }
             }
         }
-    }
+
+        selectedMapVehicle?.let { vehicle ->
+            val routeNumber = ui.routes.firstOrNull { it.id == vehicle.routeId }?.number ?: "—"
+            AlertDialog(
+                onDismissRequest = { selectedMapVehicle = null },
+                title = { Text("Маршрутка ${vehicle.identifier}") },
+                text = {
+                    Text("Маршрут: $routeNumber\nСтатус: ${if (vehicle.active) "активна" else "неактивна"}")
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        onToggleFavorite(vehicle)
+                        selectedMapVehicle = null
+                    }) {
+                        Text(if (isFavorite(vehicle.id)) "Убрать из избранного" else "Добавить в избранное")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { selectedMapVehicle = null }) { Text("Закрыть") }
+                },
+            )
+        }
 
         if (pickerOpen) {
             RoutePickerScreen(
                 routes = ui.routes,
-                recentRoutes = ui.recentRoutes,
                 loading = ui.loadingRoutes,
                 error = ui.error,
                 onBack = { pickerOpen = false },
@@ -547,7 +665,6 @@ private fun PassengerMapScreen(
 @Composable
 private fun RoutePickerScreen(
     routes: List<Route>,
-    recentRoutes: List<Route>,
     loading: Boolean,
     error: String?,
     onBack: () -> Unit,
@@ -567,62 +684,110 @@ private fun RoutePickerScreen(
             .imePadding()
             .padding(horizontal = 16.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp, bottom = 14.dp)) {
-            RoundIconButton(Glyph.BACK, onBack)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(top = 10.dp, bottom = 22.dp),
+        ) {
+            Surface(
+                onClick = onBack,
+                modifier = Modifier.size(38.dp),
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(
+                    1.dp,
+                    if (LocalSafarDarkMode.current) Color(0xFF444B58) else Color(0xFFD2D2D2),
+                ),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    SafarGlyph(Glyph.BACK, MaterialTheme.colorScheme.onSurface, 21.dp)
+                }
+            }
             Spacer(Modifier.width(10.dp))
-            Text(stringResource(R.string.route_picker_title), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
+            Text(
+                stringResource(R.string.route_picker_title),
+                style = MaterialTheme.typography.titleLarge.copy(fontSize = 22.sp),
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
         }
 
-        Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surface, border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
-            Row(Modifier.padding(horizontal = 14.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(
+                1.dp,
+                if (LocalSafarDarkMode.current) Color(0xFF444B58) else Color(0xFFD2D2D2),
+            ),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 SafarGlyph(Glyph.SEARCH, MaterialTheme.colorScheme.onSurfaceVariant, 22.dp)
                 BasicTextField(
                     value = query,
                     onValueChange = { query = it },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 13.dp),
+                    modifier = Modifier.weight(1f).padding(start = 12.dp, end = 8.dp),
                     singleLine = true,
                     textStyle = TextStyle(color = MaterialTheme.colorScheme.onSurface, fontSize = 15.sp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     decorationBox = { inner ->
-                        if (query.isEmpty()) Text(stringResource(R.string.route_search_hint), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        inner()
+                        Box(contentAlignment = Alignment.CenterStart) {
+                            if (query.isEmpty()) {
+                                Text(
+                                    stringResource(R.string.route_picker_search_hint),
+                                    color = if (LocalSafarDarkMode.current) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFFB7B7B7),
+                                    fontSize = 15.sp,
+                                )
+                            }
+                            inner()
+                        }
                     },
                 )
             }
         }
 
+        Spacer(Modifier.height(22.dp))
+        Text(
+            stringResource(R.string.all_routes),
+            style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp),
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Spacer(Modifier.height(12.dp))
+
         if (loading) {
-            Text(stringResource(R.string.routes_loading), modifier = Modifier.padding(top = 20.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                stringResource(R.string.routes_loading),
+                modifier = Modifier.padding(bottom = 12.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         error?.let {
-            Text(stringResource(R.string.routes_load_error), modifier = Modifier.padding(top = 20.dp), color = Danger)
+            Text(stringResource(R.string.routes_load_error), modifier = Modifier.padding(bottom = 8.dp), color = Danger)
             Spacer(Modifier.height(8.dp))
             OutlinedRetryButton(onRetry)
+            Spacer(Modifier.height(12.dp))
         }
 
-        if (!loading && recentRoutes.isNotEmpty()) {
-            Spacer(Modifier.height(20.dp))
-            Text(stringResource(R.string.recent_routes), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                recentRoutes.take(3).forEach { route ->
-                    Surface(
-                        modifier = Modifier.clickable { onRouteSelected(route) },
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (LocalSafarDarkMode.current) Color(0xFF25354B) else SoftBlue,
-                    ) {
-                        Text(route.number, modifier = Modifier.padding(horizontal = 18.dp, vertical = 11.dp), color = SafarBlue, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(22.dp))
-        Text(stringResource(R.string.all_routes), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
-        Spacer(Modifier.height(8.dp))
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             items(filtered, key = { it.id }) { route ->
                 RouteRow(route = route, onClick = { onRouteSelected(route) })
+            }
+            item(key = "route_picker_footer") {
+                Column {
+                    Spacer(Modifier.height(100.dp))
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 10.dp),
+                        color = if (LocalSafarDarkMode.current) Color(0xFF2B3442) else Color(0xFFE9EDF2),
+                        thickness = 1.dp,
+                    )
+                    Spacer(Modifier.height(100.dp))
+                }
             }
         }
     }
@@ -631,26 +796,47 @@ private fun RoutePickerScreen(
 @Composable
 private fun RouteRow(route: Route, onClick: () -> Unit) {
     Surface(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 84.dp).clickable(onClick = onClick),
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            1.dp,
+            if (LocalSafarDarkMode.current) Color(0xFF343B48) else Color(0xFFD8D8D8),
+        ),
         shadowElevation = 1.dp,
     ) {
-        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Surface(shape = RoundedCornerShape(13.dp), color = if (LocalSafarDarkMode.current) Color(0xFF25354B) else SoftBlue) {
-                Text(route.number, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp), color = SafarBlue, fontWeight = FontWeight.Bold)
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = if (LocalSafarDarkMode.current) Color(0xFF25354B) else SoftBlue,
+            ) {
+                Box(Modifier.size(52.dp), contentAlignment = Alignment.Center) {
+                    Text(
+                        route.number,
+                        color = SafarBlue,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
             }
             Spacer(Modifier.width(14.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(route.number, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    stringResource(R.string.route_vehicle_count, 0),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
+                    fontWeight = FontWeight.Bold,
+                )
                 Text(
                     if (route.path.size >= 2) stringResource(R.string.route_ready)
                     else stringResource(R.string.route_path_unavailable),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
                 )
             }
-            SafarGlyph(Glyph.CHEVRON, MaterialTheme.colorScheme.onSurfaceVariant, 21.dp)
         }
     }
 }
@@ -666,9 +852,6 @@ private fun OutlinedRetryButton(onClick: () -> Unit) {
         Text(stringResource(R.string.retry), modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp), color = SafarBlue, fontWeight = FontWeight.SemiBold)
     }
 }
-
-private fun activeVehicleForFavorite(active: List<Vehicle>, nearest: Vehicle?): Vehicle? =
-    nearest ?: active.firstOrNull()
 
 private data class VehicleMock(val identifier: String, val route: String, val direction: String, val eta: String, val distance: String, val active: Boolean)
 
@@ -828,101 +1011,23 @@ private fun ProfileMenuCard(rows: List<ProfileRow>) {
 }
 
 @Composable
-private fun VehicleInfoDialog(
-    vehicle: Vehicle,
-    routeNumber: String?,
-    passengerPoint: GeoPoint?,
-    isFavorite: Boolean,
-    onToggleFavorite: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val distanceMeters = passengerPoint?.let { point ->
-        vehicle.currentLocation?.let { location ->
-            NearestVehicleCalculator.distanceMeters(point, GeoPoint(location.latitude, location.longitude))
-        }
-    }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.vehicle_info_title, vehicle.identifier)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (!routeNumber.isNullOrBlank()) {
-                    Text(stringResource(R.string.vehicle_info_route, routeNumber))
-                }
-                Text(stringResource(R.string.vehicle_info_active), color = SafarBlue, fontWeight = FontWeight.SemiBold)
-                if (distanceMeters != null) {
-                    val distanceText = if (distanceMeters < 1_000.0) {
-                        "${distanceMeters.roundToInt()} м"
-                    } else {
-                        String.format(java.util.Locale.US, "%.1f км", distanceMeters / 1_000.0)
-                    }
-                    Text(stringResource(R.string.vehicle_info_distance, distanceText))
-                    Text(stringResource(R.string.vehicle_info_eta, NearestVehicleCalculator.etaMinutes(distanceMeters)))
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onToggleFavorite) {
-                Text(
-                    if (isFavorite) stringResource(R.string.remove_from_favorites)
-                    else stringResource(R.string.add_to_favorites)
-                )
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) }
-        },
-    )
-}
-
-@Composable
 fun DriverMainScreen(state: OnboardingState, onLanguageSelected: (String) -> Unit, onLogout: () -> Unit) {
     var tab by remember { mutableStateOf(DriverTab.HOME) }
     val driverViewModel: DriverViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
     val ui by driverViewModel.uiState.collectAsState()
     val context = LocalContext.current
+    // Keep the driver's last map fix alive while Home is removed from the
+    // composition on Statistics/Profile tabs.
+    val driverLocationProvider = remember(context) { AndroidLocationProvider(context.applicationContext) }
+    val driverLocation = ui.ownDisplayLocation
+    val driverLocationAccuracyMeters = ui.ownDisplayLocationAccuracyMeters
     val lifecycleOwner = LocalLifecycleOwner.current
     var foregroundLocationGranted by remember { mutableStateOf(hasForegroundLocationPermission(context)) }
-    var backgroundLocationGranted by remember { mutableStateOf(hasBackgroundLocationPermission(context)) }
-    // Location permissions are requested automatically as soon as the driver
-    // reaches the main screen (right after registration/login), without an
-    // extra button. rememberSaveable prevents repeated prompts on rotation.
-    var foregroundPermissionAsked by rememberSaveable { mutableStateOf(false) }
-    var backgroundPermissionAsked by rememberSaveable { mutableStateOf(false) }
-    var backgroundRationaleOpen by rememberSaveable { mutableStateOf(false) }
     // Driver GPS tracking is independent from the Work Session timer. A driver
     // with location permission and an assigned route stays visible to passengers
     // even after Pause/Finish.
     val trackingReady = foregroundLocationGranted &&
         ui.driver?.routeId != null
-
-    val backgroundLocationLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        backgroundLocationGranted = granted || hasBackgroundLocationPermission(context)
-        if (trackingReady && hasForegroundLocationPermission(context)) {
-            runCatching { DriverLocationService.start(context, ui.driver?.userId, ui.driver?.routeId) }
-        }
-    }
-
-    fun askForBackgroundLocation() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        if (hasBackgroundLocationPermission(context)) {
-            backgroundLocationGranted = true
-            return
-        }
-        val activity = context.findActivity()
-        val canAskAgain = !backgroundPermissionAsked || (activity != null &&
-            androidx.core.app.ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.ACCESS_BACKGROUND_LOCATION))
-        backgroundPermissionAsked = true
-        if (canAskAgain) {
-            // On Android 11+ the system opens the location settings page where
-            // the driver selects "Allow all the time".
-            backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-        } else {
-            openAppSettings(context)
-        }
-    }
 
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -930,41 +1035,12 @@ fun DriverMainScreen(state: OnboardingState, onLanguageSelected: (String) -> Uni
         foregroundLocationGranted = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             result[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
             hasForegroundLocationPermission(context)
-        // Background access can only be requested after foreground access.
-        // Continue the flow immediately so tracking survives app close.
-        if (foregroundLocationGranted &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            !hasBackgroundLocationPermission(context) &&
-            !backgroundPermissionAsked
-        ) {
-            backgroundRationaleOpen = true
-        }
+        // GPS publishing starts as soon as the driver has permission and an assigned route; it is not tied to the timer.
     }
-
-    LaunchedEffect(Unit) {
-        if (!hasForegroundLocationPermission(context)) {
-            if (!foregroundPermissionAsked) {
-                foregroundPermissionAsked = true
-                locationPermissionLauncher.launch(
-                    arrayOf(
-                        Manifest.permission.ACCESS_FINE_LOCATION,
-                        Manifest.permission.ACCESS_COARSE_LOCATION,
-                    )
-                )
-            }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            !hasBackgroundLocationPermission(context) &&
-            !backgroundPermissionAsked
-        ) {
-            backgroundRationaleOpen = true
-        }
-    }
-
     androidx.compose.runtime.DisposableEffect(lifecycleOwner, trackingReady) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 foregroundLocationGranted = hasForegroundLocationPermission(context)
-                backgroundLocationGranted = hasBackgroundLocationPermission(context)
                 // Re-issue the start command every time the driver screen becomes
                 // visible. If Android restarted/killed the FGS while the Compose
                 // state stayed unchanged, the old LaunchedEffect would not fire
@@ -978,56 +1054,21 @@ fun DriverMainScreen(state: OnboardingState, onLanguageSelected: (String) -> Uni
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Fallback when the automatic request was dismissed or denied.
     fun requestDriverTrackingPermission() {
         if (!foregroundLocationGranted) {
-            val activity = context.findActivity()
-            val canAskAgain = !foregroundPermissionAsked || (activity != null &&
-                androidx.core.app.ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.ACCESS_FINE_LOCATION))
-            foregroundPermissionAsked = true
-            if (canAskAgain) {
-                locationPermissionLauncher.launch(
-                    arrayOf(
-                        Manifest.permission.ACCESS_FINE_LOCATION,
-                        Manifest.permission.ACCESS_COARSE_LOCATION,
-                    )
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
                 )
-            } else {
-                openAppSettings(context)
-            }
-        } else if (!backgroundLocationGranted) {
-            backgroundRationaleOpen = true
+            )
         }
     }
 
     LaunchedEffect(trackingReady) {
-        // Notification permission is requested only from Profile -> Notifications.
         if (trackingReady) {
             runCatching { DriverLocationService.start(context, ui.driver?.userId, ui.driver?.routeId) }
         }
-    }
-
-    if (backgroundRationaleOpen) {
-        AlertDialog(
-            onDismissRequest = {
-                backgroundRationaleOpen = false
-                backgroundPermissionAsked = true
-            },
-            title = { Text(stringResource(R.string.background_location_title)) },
-            text = { Text(stringResource(R.string.background_location_message)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    backgroundRationaleOpen = false
-                    askForBackgroundLocation()
-                }) { Text(stringResource(R.string.background_location_allow)) }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    backgroundRationaleOpen = false
-                    backgroundPermissionAsked = true
-                }) { Text(stringResource(R.string.background_location_later)) }
-            },
-        )
     }
 
     Scaffold(
@@ -1053,8 +1094,30 @@ fun DriverMainScreen(state: OnboardingState, onLanguageSelected: (String) -> Uni
                 onResumeWork = driverViewModel::resumeWork,
                 onFinishWork = driverViewModel::finishWork,
                 foregroundLocationGranted = foregroundLocationGranted,
-                backgroundLocationGranted = backgroundLocationGranted,
                 onRequestTrackingPermission = ::requestDriverTrackingPermission,
+                onLocateDriver = { onLocationFound ->
+                    if (!foregroundLocationGranted) {
+                        GpsDiagnosticLog.recordEvent(context, "gps", "driver_locate_pressed", "permission=false; requesting_permission=true")
+                        requestDriverTrackingPermission()
+                    } else {
+                        GpsDiagnosticLog.recordEvent(context, "gps", "driver_locate_pressed", "permission=true; requesting_fresh_fix=true")
+                        driverLocationProvider.currentDisplayLocationSample { sample ->
+                            GpsDiagnosticLog.recordEvent(context, "gps", "driver_locate_result", "fix_present=${sample != null}; provider=${sample?.provider}")
+                            if (sample != null) {
+                                driverViewModel.updateOwnDisplayLocation(sample.point, sample.accuracyMeters, sample)
+                                onLocationFound()
+                            }
+                        }
+                    }
+                },
+                driverLocationProvider = driverLocationProvider,
+                driverLocation = driverLocation,
+                onDriverLocationChanged = { driverViewModel.updateOwnDisplayLocation(it, ui.ownDisplayLocationAccuracyMeters) },
+                onDriverLocationSample = { sample ->
+                    driverViewModel.updateOwnDisplayLocation(sample.point, sample.accuracyMeters, sample)
+                },
+                driverLocationAccuracyMeters = driverLocationAccuracyMeters,
+                onDriverLocationAccuracyChanged = driverViewModel::updateOwnDisplayLocationAccuracy,
                 modifier = Modifier.padding(padding),
             )
             DriverTab.STATS -> DriverStatisticsRealScreen(modifier = Modifier.padding(padding))
@@ -1080,43 +1143,6 @@ private fun russianPeopleWord(count: Int): String {
     }
 }
 
-/** A passenger this close to a vehicle is treated as being on board. */
-internal const val ON_BOARD_DISTANCE_METERS = 30.0
-
-private fun passengersNotOnBoard(
-    driverPoint: GeoPoint?,
-    passengers: List<PassengerLocation>,
-): List<PassengerLocation> {
-    if (driverPoint == null) return passengers
-    return passengers.filter { passenger ->
-        distanceBetweenMeters(driverPoint, GeoPoint(passenger.latitude, passenger.longitude)) > ON_BOARD_DISTANCE_METERS
-    }
-}
-
-private fun passengersWaitingForDriver(
-    driverPoint: GeoPoint?,
-    passengers: List<PassengerLocation>,
-    activeVehicles: List<Vehicle>,
-    ownVehicleId: String?,
-): List<PassengerLocation> {
-    val candidates = passengersNotOnBoard(driverPoint, passengers)
-    if (driverPoint == null) return candidates
-    val otherVehicles = activeVehicles
-        .filter { it.id != ownVehicleId }
-        .mapNotNull { vehicle -> vehicle.currentLocation?.let { GeoPoint(it.latitude, it.longitude) } }
-        // Our own vehicle can appear in the shared snapshot; ignore it.
-        .filter { distanceBetweenMeters(it, driverPoint) > 12.0 }
-    return candidates.filter { passenger ->
-        val passengerPoint = GeoPoint(passenger.latitude, passenger.longitude)
-        val ownDistance = distanceBetweenMeters(driverPoint, passengerPoint)
-        otherVehicles.none { other ->
-            val otherDistance = distanceBetweenMeters(other, passengerPoint)
-            // Passenger already inside another vehicle, or another vehicle is closer.
-            otherDistance <= ON_BOARD_DISTANCE_METERS || otherDistance < ownDistance
-        }
-    }
-}
-
 private fun distanceBetweenMeters(a: GeoPoint, b: GeoPoint): Double {
     val earthRadius = 6_371_000.0
     val dLat = Math.toRadians(b.latitude - a.latitude)
@@ -1139,12 +1165,17 @@ private fun DriverHomeScreen(
     onResumeWork: () -> Unit,
     onFinishWork: () -> Unit,
     foregroundLocationGranted: Boolean,
-    backgroundLocationGranted: Boolean,
     onRequestTrackingPermission: () -> Unit,
+    onLocateDriver: (onLocationFound: () -> Unit) -> Unit,
+    driverLocationProvider: AndroidLocationProvider,
+    driverLocation: GeoPoint?,
+    onDriverLocationChanged: (GeoPoint?) -> Unit,
+    onDriverLocationSample: (LocationSample) -> Unit,
+    driverLocationAccuracyMeters: Double?,
+    onDriverLocationAccuracyChanged: (Double?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val darkMode = LocalSafarDarkMode.current
-    val setDarkMode = LocalSetSafarDarkMode.current
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var timerPanelExpanded by remember { mutableStateOf(true) }
     val context = LocalContext.current
@@ -1210,9 +1241,6 @@ private fun DriverHomeScreen(
     val routeNumber = ui.selectedRoute?.number ?: stringResource(R.string.route_not_selected)
     val elapsed = session?.let { WorkSessionTimer.elapsedWorkSeconds(it, now) } ?: 0L
 
-    val driverLocationProvider = remember(context) { AndroidLocationProvider(context.applicationContext) }
-    var driverLocation by remember { mutableStateOf<GeoPoint?>(null) }
-    var driverLocationAccuracyMeters by remember { mutableStateOf<Double?>(null) }
     // Null means the compass has not produced a measured angle yet. Keep this
     // nullable for publishing so a placeholder north angle is never sent to Supabase.
     var driverHeadingDegrees by remember { mutableStateOf<Float?>(null) }
@@ -1240,31 +1268,62 @@ private fun DriverHomeScreen(
     }
 
     LaunchedEffect(foregroundLocationGranted) {
+        GpsDiagnosticLog.recordEnvironment(context, "driver_permission_state_change")
+        GpsDiagnosticLog.recordEvent(context, "gps", "driver_permission_state", "foreground_location_granted=$foregroundLocationGranted")
         if (!foregroundLocationGranted) {
-            driverLocation = null
+            onDriverLocationChanged(null)
+            onDriverLocationAccuracyChanged(null)
             return@LaunchedEffect
         }
 
         // DriverHomeScreen is removed from composition when the user opens
-        // another tab. Re-seed the blue dot from Android's fresh cached fix
-        // immediately on return instead of waiting for the next movement update.
+        // another tab. Re-seed from a cached fix, then actively request a fresh
+        // one if Android has no recent cache; the shared stream may take a few
+        // seconds to produce its next callback after the screen is restored.
         driverLocationProvider.lastKnownDisplayLocation { cachedPoint ->
-            if (cachedPoint != null) driverLocation = cachedPoint
+            GpsDiagnosticLog.recordEvent(context, "gps", "driver_last_known_result", "fix_present=${cachedPoint != null}")
+            if (cachedPoint != null) {
+                onDriverLocationChanged(cachedPoint)
+            } else {
+                driverLocationProvider.currentDisplayLocationSample { freshSample ->
+                    GpsDiagnosticLog.recordEvent(context, "gps", "driver_initial_one_shot_result", "fix_present=${freshSample != null}; provider=${freshSample?.provider}")
+                    if (freshSample != null) {
+                        onDriverLocationSample(freshSample)
+                    }
+                }
+            }
         }
 
         while (true) {
             try {
+                // The local blue dot has its own display filter. The foreground
+                // service still publishes the stricter tracking stream.
                 driverLocationProvider.displayLocationSamples().collect { sample ->
-                    driverLocation = sample.point
-                    driverLocationAccuracyMeters = sample.accuracyMeters
+                    onDriverLocationSample(sample)
                 }
                 android.util.Log.w("SafarDriverLocation", "Location stream ended; retrying")
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
+                GpsDiagnosticLog.recordEvent(context, "gps", "driver_location_collection_failed", "class=${error.javaClass.name}; message=${error.message}")
                 android.util.Log.w("SafarDriverLocation", "Location stream failed; retrying", error)
             }
             delay(1_000L)
+        }
+    }
+
+    // A callback stream can stay active without ever producing its first fix
+    // on a fresh device (cold GPS, approximate-only permission, or Play Services
+    // startup). Retry one-shot Android fixes until the local marker is seeded.
+    LaunchedEffect(foregroundLocationGranted, driverLocation == null) {
+        if (!foregroundLocationGranted || driverLocation != null) return@LaunchedEffect
+        while (driverLocation == null && hasForegroundLocationPermission(context)) {
+            driverLocationProvider.currentDisplayLocationSample { sample ->
+                if (sample != null) {
+                    onDriverLocationSample(sample)
+                }
+            }
+            delay(15_000L)
         }
     }
 
@@ -1283,18 +1342,6 @@ private fun DriverHomeScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        // Passengers that have boarded this vehicle are within a few meters of
-        // the driver: hide them so no passenger icon sits on top of the driver's
-        // own marker. Boarded passengers also stop publishing on their side.
-        val visiblePassengers = remember(ui.passengerLocations, driverLocation) {
-            passengersNotOnBoard(driverLocation, ui.passengerLocations)
-        }
-        // The "waiting for you" counter only includes passengers for whom this
-        // driver is the nearest active vehicle on the route.
-        val waitingPassengers = remember(ui.passengerLocations, ui.activeVehicles, driverLocation, ui.driver?.vehicleId) {
-            passengersWaitingForDriver(driverLocation, ui.passengerLocations, ui.activeVehicles, ui.driver?.vehicleId)
-        }
-
         // The map is the primary surface of the driver home screen. There is
         // intentionally no parent verticalScroll here, so drag gestures reach
         // MapLibre instead of scrolling the whole page.
@@ -1302,14 +1349,19 @@ private fun DriverHomeScreen(
             route = ui.selectedRoute,
             passengerLocation = driverLocation,
             locationAccuracyMeters = driverLocationAccuracyMeters,
+            locationDeviceType = "driver",
+            locationRawSampleId = ui.ownDisplayRawSampleId,
+            locationFilterDecisionId = ui.ownDisplayFilterDecisionId,
+            locationFilterInstanceId = ui.ownDisplayFilterInstanceId,
+            locationFilterKind = ui.ownDisplayFilterKind,
+            locationCoordinateSourceSampleId = ui.ownDisplayCoordinateSourceSampleId,
             // Keep the direction sector visible while the compass initializes.
             // Actual measured readings replace this temporary north fallback.
             headingDegrees = driverHeadingDegrees ?: 0f,
             locationPermissionGranted = foregroundLocationGranted,
             locateRequestId = driverLocateRequestId,
-            onLocateUser = {
-                if (driverLocation != null) driverLocateRequestId += 1L
-            },
+            onLocateUser = { onLocateDriver { driverLocateRequestId += 1L } },
+            locateControlSymbol = "locate",
             vehicleLocations = ui.activeVehicles
                 .filter { vehicle ->
                     vehicle.id != ui.driver?.vehicleId &&
@@ -1326,7 +1378,7 @@ private fun DriverHomeScreen(
                         } ?: true)
                 }
                 .mapNotNull { vehicle -> vehicle.currentLocation?.let { vehicle to it } },
-            passengerLocations = visiblePassengers,
+            passengerLocations = ui.passengerLocations,
             focusPoint = passengerFocusPoint,
             focusPointRequestId = passengerFocusRequestId,
             routeOpacity = 0.78f,
@@ -1361,21 +1413,21 @@ private fun DriverHomeScreen(
             )
         }
 
-        if (waitingPassengers.isNotEmpty()) {
+        if (ui.passengerLocations.isNotEmpty()) {
             Surface(
                 onClick = {
                     val origin = driverLocation
                     val nearestPassenger = origin?.let { driverPoint ->
-                        waitingPassengers.minByOrNull { passenger ->
+                        ui.passengerLocations.minByOrNull { passenger ->
                             distanceBetweenMeters(driverPoint, GeoPoint(passenger.latitude, passenger.longitude))
                         }
-                    } ?: waitingPassengers.firstOrNull()
+                    }
                     if (nearestPassenger != null) {
                         passengerFocusPoint = GeoPoint(nearestPassenger.latitude, nearestPassenger.longitude)
                         passengerFocusRequestId += 1L
                     }
                 },
-                modifier = Modifier.align(Alignment.TopCenter).padding(top = 82.dp),
+                modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 8.dp),
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.surface,
                 shadowElevation = 4.dp,
@@ -1385,7 +1437,7 @@ private fun DriverHomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Ожидают вас: ${waitingPassengers.size} ${russianPeopleWord(waitingPassengers.size)}",
+                        text = "Ожидают вас: ${ui.passengerLocations.size} ${russianPeopleWord(ui.passengerLocations.size)}",
                         color = MaterialTheme.colorScheme.onSurface,
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
@@ -1397,62 +1449,12 @@ private fun DriverHomeScreen(
             }
         }
 
-        // Header is an overlay rather than a separate page section. Only the
-        // controls inside it consume touches; the rest of the map remains free
-        // for pan/zoom gestures.
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Surface(
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(18.dp),
-                color = MaterialTheme.colorScheme.surface,
-                shadowElevation = 5.dp,
-            ) {
-                Column(Modifier.padding(horizontal = 16.dp, vertical = 11.dp)) {
-                    Text(
-                        stringResource(R.string.driver_home_title),
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                    )
-                    Text(
-                        stringResource(R.string.driver_home_subtitle),
-                        color = Muted,
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                    )
-                }
-            }
-            Spacer(Modifier.width(10.dp))
-            Surface(
-                onClick = { setDarkMode(!darkMode) },
-                modifier = Modifier.size(50.dp),
-                shape = RoundedCornerShape(16.dp),
-                color = if (darkMode) Color(0xFF29364A) else SoftBlue,
-                shadowElevation = 2.dp,
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    if (darkMode) {
-                        SafarGlyph(Glyph.MOON, Color(0xFFBBD2FF), 25.dp)
-                    } else {
-                        SafarGlyph(Glyph.SUN, SafarBlue, 25.dp)
-                    }
-                }
-            }
-        }
-
-        if (!foregroundLocationGranted || !backgroundLocationGranted) {
+        if (!foregroundLocationGranted) {
             Surface(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .statusBarsPadding()
-                    .padding(start = 16.dp, top = 76.dp),
+                    .padding(start = 16.dp, top = if (ui.passengerLocations.isNotEmpty()) 56.dp else 8.dp),
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surface,
                 shadowElevation = 3.dp,
@@ -1466,15 +1468,13 @@ private fun DriverHomeScreen(
                     SafarGlyph(Glyph.PIN, Muted, 20.dp)
                     Spacer(Modifier.width(7.dp))
                     Text(
-                        if (!foregroundLocationGranted) stringResource(R.string.location_permission_needed)
-                        else stringResource(R.string.background_location_needed),
+                        stringResource(R.string.location_permission_needed),
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                 }
             }
         }
-
         // Collapsible work-session panel keeps the map usable on smaller screens.
         Surface(
             modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
@@ -1483,17 +1483,12 @@ private fun DriverHomeScreen(
             shadowElevation = 8.dp,
         ) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = if (timerPanelExpanded) 12.dp else 8.dp)) {
-                if (ui.driverApplication != null || ui.driver?.verified == false) {
-                    Text(
-                        stringResource(R.string.driver_pending_approval),
-                        color = Muted,
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    )
-                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(shape = CircleShape, color = if (status == WorkSessionStatus.ACTIVE) SuccessSoft else SoftBlue) {
-                        Box(Modifier.size(10.dp))
+                    Surface(
+                        shape = CircleShape,
+                        color = if (status == WorkSessionStatus.ACTIVE) Success else Muted,
+                    ) {
+                        Box(Modifier.size(9.dp))
                     }
                     Spacer(Modifier.width(8.dp))
                     Text(statusText, color = statusColor, fontWeight = FontWeight.SemiBold,
@@ -1545,19 +1540,19 @@ private fun DriverHomeScreen(
                     when (status) {
                         WorkSessionStatus.NOT_STARTED, WorkSessionStatus.COMPLETED ->
                             PrimaryActionButton(if (status == WorkSessionStatus.COMPLETED) stringResource(R.string.start_new_work) else stringResource(R.string.start_work),
-                                Glyph.PLAY, enabled = !ui.actionInProgress && ui.driver?.verified == true) {
+                                Glyph.PLAY, enabled = !ui.actionInProgress && ui.driver != null) {
                                 // Backend session state controls the button and timer.
                                 // Do not start a local countdown before startWork succeeds.
                                 onStartWork()
                             }
                         WorkSessionStatus.ACTIVE -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SecondaryActionButton(stringResource(R.string.pause_work), Glyph.PAUSE, Modifier.weight(1f), enabled = !ui.actionInProgress && ui.driver?.verified == true) {
+                            SecondaryActionButton(stringResource(R.string.pause_work), Glyph.PAUSE, Modifier.weight(1f), enabled = !ui.actionInProgress && ui.driver != null) {
                                 tripTimerPausedRemainingMs = (tripTimerDeadlineMs - System.currentTimeMillis()).coerceAtLeast(0L)
                                 tripTimerEnabled = false
                                 timerPrefs.edit().putBoolean("enabled", false).putLong("paused_remaining_ms", tripTimerPausedRemainingMs).apply()
                                 onPauseWork()
                             }
-                            PrimaryActionButton(stringResource(R.string.finish_work), Glyph.CHECK, Modifier.weight(1f), enabled = !ui.actionInProgress && ui.driver?.verified == true) {
+                            PrimaryActionButton(stringResource(R.string.finish_work), Glyph.CHECK, Modifier.weight(1f), enabled = !ui.actionInProgress && ui.driver != null) {
                                 tripTimerEnabled = false
                                 tripTimerPausedRemainingMs = 0L
                                 tripTimerDeadlineMs = 0L
@@ -1566,7 +1561,7 @@ private fun DriverHomeScreen(
                             }
                         }
                         WorkSessionStatus.PAUSED -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            PrimaryActionButton(stringResource(R.string.continue_work), Glyph.PLAY, Modifier.weight(1f), enabled = !ui.actionInProgress && ui.driver?.verified == true) {
+                            PrimaryActionButton(stringResource(R.string.continue_work), Glyph.PLAY, Modifier.weight(1f), enabled = !ui.actionInProgress && ui.driver != null) {
                                 val remaining = tripTimerPausedRemainingMs.takeIf { it > 0L } ?: tripTimerDurationMinutes * 60_000L
                                 tripTimerDeadlineMs = System.currentTimeMillis() + remaining
                                 tripTimerEnabled = true
@@ -1574,7 +1569,7 @@ private fun DriverHomeScreen(
                                 timerPrefs.edit().putBoolean("enabled", true).putLong("deadline_ms", tripTimerDeadlineMs).putLong("paused_remaining_ms", 0L).apply()
                                 onResumeWork()
                             }
-                            SecondaryActionButton(stringResource(R.string.finish_work), Glyph.CHECK, Modifier.weight(1f), enabled = !ui.actionInProgress && ui.driver?.verified == true) {
+                            SecondaryActionButton(stringResource(R.string.finish_work), Glyph.CHECK, Modifier.weight(1f), enabled = !ui.actionInProgress && ui.driver != null) {
                                 tripTimerEnabled = false
                                 tripTimerPausedRemainingMs = 0L
                                 tripTimerDeadlineMs = 0L
@@ -1604,27 +1599,6 @@ private fun StatMini(label: String, value: String, modifier: Modifier) {
     }
 }
 
-
-internal fun hasBackgroundLocationPermission(context: android.content.Context): Boolean =
-    Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
-        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
-
-internal tailrec fun android.content.Context.findActivity(): android.app.Activity? = when (this) {
-    is android.app.Activity -> this
-    is android.content.ContextWrapper -> baseContext.findActivity()
-    else -> null
-}
-
-internal fun openAppSettings(context: android.content.Context) {
-    runCatching {
-        context.startActivity(
-            android.content.Intent(
-                android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                android.net.Uri.fromParts("package", context.packageName, null),
-            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-    }
-}
 
 private fun hasForegroundLocationPermission(context: android.content.Context): Boolean =
     ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
@@ -1859,7 +1833,6 @@ private fun DriverProfileScreen(state: OnboardingState, route: Route?, modifier:
                 ProfileRow(Glyph.PERSON, stringResource(R.string.edit_profile)),
                 ProfileRow(Glyph.BELL, stringResource(R.string.notifications)),
                 ProfileRow(Glyph.LANGUAGE, stringResource(R.string.language_label), state.languageTag.uppercase()),
-                ProfileRow(Glyph.SHIELD, stringResource(R.string.driver_verification), stringResource(R.string.coming_later)),
                 ProfileRow(Glyph.HELP, stringResource(R.string.help)),
                 ProfileRow(Glyph.INFO, stringResource(R.string.about_app), "v0.1.0"),
             ),
@@ -1954,7 +1927,7 @@ internal fun EmptyState(glyph: Glyph, title: String, subtitle: String) {
     }
 }
 
-internal enum class Glyph { MAP, STAR, STAR_FILLED, PERSON, HOME, STATS, SEARCH, PIN, LOCATE, BUS, CHEVRON, BACK, PLUS, CLOCK, ROUTE, SETTINGS, BELL, LANGUAGE, HELP, INFO, LOGOUT, PLAY, PAUSE, CHECK, SHIELD, MOON, SUN }
+internal enum class Glyph { MAP, STAR, STAR_FILLED, PERSON, HOME, STATS, SEARCH, PIN, LOCATE, NAVIGATION_ARROW, LOCATE_AIRCRAFT, BUS, CHEVRON, BACK, PLUS, CLOCK, ROUTE, SETTINGS, BELL, LANGUAGE, HELP, INFO, LOGOUT, PLAY, PAUSE, CHECK, SHIELD, MOON, SUN }
 
 @Composable
 private fun SafarBottomBar(
@@ -2001,7 +1974,7 @@ private fun RoundIconButton(glyph: Glyph, onClick: () -> Unit, tint: Color = Mat
 }
 
 @Composable
-private fun SafarGlyph(glyph: Glyph, tint: Color, size: androidx.compose.ui.unit.Dp) {
+internal fun SafarGlyph(glyph: Glyph, tint: Color, size: androidx.compose.ui.unit.Dp) {
     val stroke = Stroke(width = with(LocalDensity.current) { 1.9.dp.toPx() }, cap = StrokeCap.Round, join = StrokeJoin.Round)
     Canvas(Modifier.size(size)) {
         val w = this.size.width
@@ -2054,6 +2027,28 @@ private fun SafarGlyph(glyph: Glyph, tint: Color, size: androidx.compose.ui.unit
                 drawLine(tint,Offset(cx,h*.80f),Offset(cx,h),stroke.width)
                 drawLine(tint,Offset(0f,cy),Offset(w*.20f,cy),stroke.width)
                 drawLine(tint,Offset(w*.80f,cy),Offset(w,cy),stroke.width)
+            }
+            Glyph.NAVIGATION_ARROW -> {
+                val p = Path().apply {
+                    moveTo(w * .82f, h * .12f)
+                    lineTo(w * .60f, h * .86f)
+                    lineTo(w * .49f, h * .59f)
+                    lineTo(w * .14f, h * .48f)
+                    close()
+                }
+                drawPath(p, tint)
+            }
+            Glyph.LOCATE_AIRCRAFT -> {
+                val p = Path().apply {
+                    moveTo(w * .88f, h * .10f)
+                    lineTo(w * .18f, h * .40f)
+                    quadraticTo(w * .10f, h * .44f, w * .20f, h * .49f)
+                    lineTo(w * .48f, h * .55f)
+                    lineTo(w * .55f, h * .83f)
+                    quadraticTo(w * .58f, h * .93f, w * .64f, h * .84f)
+                    close()
+                }
+                drawPath(p, tint)
             }
             Glyph.BUS -> {
                 drawRoundRect(tint, Offset(w*.20f,h*.18f), Size(w*.60f,h*.62f), cornerRadius = androidx.compose.ui.geometry.CornerRadius(w*.10f, w*.10f), style=stroke)

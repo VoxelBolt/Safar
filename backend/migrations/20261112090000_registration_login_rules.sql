@@ -26,7 +26,9 @@ language sql
 immutable
 set search_path = ''
 as $$
-    select pg_catalog.regexp_replace(coalesce(p, ''), '[^0-9+]', '', 'g');
+    -- Ignore punctuation and the optional international '+' prefix so the
+    -- same phone number cannot be registered twice with different formatting.
+    select pg_catalog.regexp_replace(coalesce(p, ''), '[^0-9]', '', 'g');
 $$;
 
 create or replace function public.safar_normalize_name(p text)

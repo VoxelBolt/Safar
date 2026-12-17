@@ -44,13 +44,20 @@ class DriverLocationService : Service() {
     private var publishingJob: Job? = null
     private var locationStreamJob: Job? = null
     private var headingJob: Job? = null
+    private var travelDirectionJob: Job? = null
+    private val travelDirectionEstimator = TravelDirectionEstimator()
     @Volatile private var latestHeadingDegrees: Float? = null
+    @Volatile private var latestGpsTravelHeadingDegrees: Float? = null
     @Volatile private var lastPublishedHeadingDegrees: Float? = null
+    @Volatile private var lastPublishedHeadingFromGps: Boolean? = null
     @Volatile private var lastHeadingPublishRequestAtMs = 0L
     @Volatile private var lastHeadingPublishedAtMs = 0L
     @Volatile private var lastAcceptedLocation: LocationSample? = null
     private val locationPublishMutex = Mutex()
     private var lastPublishedLocationTimestamp = 0L
+    private var lastPublishedLocationPoint: com.safar.app.domain.model.GeoPoint? = null
+    private var lastQueuedLocationPoint: com.safar.app.domain.model.GeoPoint? = null
+    private var lastQueuedFixAtMs = 0L
     @Volatile private var lastSuccessfulPublishAtMs = 0L
     private val driverSnapshot = AtomicReference<Driver?>(null)
     @Volatile private var driverSnapshotLoadedAt = 0L
@@ -161,19 +168,9 @@ class DriverLocationService : Service() {
                             if (degrees.isFinite()) {
                                 val normalized = ((degrees % 360f) + 360f) % 360f
                                 latestHeadingDegrees = normalized
-
-                                // GPS timestamps often stop changing while the vehicle is parked.
-                                // Publish meaningful compass turns independently of new GPS fixes.
-                                val lastPublished = lastPublishedHeadingDegrees
-                                val now = System.currentTimeMillis()
-                                val headingChanged = lastPublished == null ||
-                                    angularDifferenceDegrees(lastPublished, normalized) >= HEADING_CHANGE_THRESHOLD_DEGREES
-                                if (networkAvailable && headingChanged &&
-                                    now - lastHeadingPublishRequestAtMs >= HEADING_PUBLISH_MIN_INTERVAL_MS
-                                ) {
-                                    lastHeadingPublishRequestAtMs = now
-                                    publishLastAcceptedLocation()
-                                }
+                                // Use compass at rest; sustained GPS course takes
+                                // priority while the vehicle is actually moving.
+                                requestHeadingPublishIfNeeded()
                             }
                         }
                         android.util.Log.w(TAG, "Compass stream ended; retrying")
@@ -181,6 +178,25 @@ class DriverLocationService : Service() {
                         throw error
                     } catch (error: Exception) {
                         android.util.Log.w(TAG, "Compass stream failed; retrying", error)
+                    }
+                    delay(1_000L)
+                }
+            }
+        }
+
+        if (travelDirectionJob?.isActive != true) {
+            travelDirectionJob = scope.launch {
+                while (currentCoroutineContext().isActive) {
+                    try {
+                        locationProvider.travelDirectionSamples().collect { sample ->
+                            latestGpsTravelHeadingDegrees = travelDirectionEstimator.update(sample)
+                            requestHeadingPublishIfNeeded()
+                        }
+                        android.util.Log.w(TAG, "Travel direction stream ended; retrying")
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        android.util.Log.w(TAG, "Travel direction stream failed; retrying", error)
                     }
                     delay(1_000L)
                 }
@@ -285,8 +301,9 @@ class DriverLocationService : Service() {
                 val latest = lastAcceptedLocation ?: return
                 val now = System.currentTimeMillis()
                 val fixAgeMs = now - latest.timestampEpochMs
-                // Do not reactivate an old point after an outage. A fresh GPS
-                // callback will make the vehicle active again immediately.
+                // Keep short gaps in Android's fused callbacks from marking an
+                // otherwise active driver offline, but stop heartbeating once
+                // the last accepted GPS fix is genuinely stale.
                 if (fixAgeMs < -30_000L || fixAgeMs > MAX_HEARTBEAT_FIX_AGE_MS) return
                 publishAcceptedSample(driver, latest)
             } catch (cancelled: CancellationException) {
@@ -297,16 +314,54 @@ class DriverLocationService : Service() {
         }
     }
 
+    @Synchronized
+    private fun requestHeadingPublishIfNeeded() {
+        if (!networkAvailable) return
+        val usesGpsTravelHeading = latestGpsTravelHeadingDegrees != null
+        val desiredHeading = latestGpsTravelHeadingDegrees ?: latestHeadingDegrees ?: return
+        val previousHeading = lastPublishedHeadingDegrees
+        val sourceChanged = lastPublishedHeadingFromGps?.let { it != usesGpsTravelHeading } == true
+        val angleChanged = previousHeading == null ||
+            angularDifferenceDegrees(previousHeading, desiredHeading) >= HEADING_CHANGE_THRESHOLD_DEGREES
+        val now = System.currentTimeMillis()
+        val firstHeading = previousHeading == null
+        if ((!sourceChanged && !angleChanged) ||
+            !firstHeading && now - lastHeadingPublishedAtMs < HEADING_PUBLISH_MIN_INTERVAL_MS ||
+            now - lastHeadingPublishRequestAtMs < HEADING_PUBLISH_MIN_INTERVAL_MS
+        ) return
+
+        lastHeadingPublishRequestAtMs = now
+        scope.launch { publishLastAcceptedLocation() }
+    }
+
     private suspend fun publishAcceptedSample(driver: Driver, sample: LocationSample) {
         val publishNow = System.currentTimeMillis()
-        val isNewGpsFix = sample.timestampEpochMs > lastPublishedLocationTimestamp
-        val heading = latestHeadingDegrees
-        val headingChanged = heading != null && (
+        val lastPoint = lastPublishedLocationPoint
+        val movedMeters = lastPoint?.let { distanceMeters(it.latitude, it.longitude, sample.point.latitude, sample.point.longitude) }
+            ?: Double.POSITIVE_INFINITY
+        // The stabilizer emits a timestamped held fix while the driver is
+        // stationary. Sending each one created a location write and a realtime
+        // notification every couple of seconds without changing the map point.
+        // Keep full cadence while moving; while stopped, publish only meaningful
+        // displacement and let the existing heartbeat preserve online status.
+        val isNewGpsFix = sample.timestampEpochMs > lastPublishedLocationTimestamp &&
+            movedMeters >= MIN_DRIVER_PUBLISH_MOVE_METERS
+        val usesGpsTravelHeading = latestGpsTravelHeadingDegrees != null
+        val measuredHeading = latestGpsTravelHeadingDegrees ?: latestHeadingDegrees
+        val firstHeading = measuredHeading != null && lastPublishedHeadingDegrees == null
+        val headingSourceChanged = measuredHeading != null &&
+            lastPublishedHeadingFromGps?.let { it != usesGpsTravelHeading } == true
+        val headingChanged = headingSourceChanged || measuredHeading != null && (
             lastPublishedHeadingDegrees == null ||
-                angularDifferenceDegrees(lastPublishedHeadingDegrees!!, heading) >= HEADING_CHANGE_THRESHOLD_DEGREES
+                angularDifferenceDegrees(lastPublishedHeadingDegrees!!, measuredHeading) >= HEADING_CHANGE_THRESHOLD_DEGREES
             )
         val canPublishHeading = headingChanged &&
-            publishNow - lastHeadingPublishedAtMs >= HEADING_PUBLISH_MIN_INTERVAL_MS
+            (firstHeading || publishNow - lastHeadingPublishedAtMs >= HEADING_PUBLISH_MIN_INTERVAL_MS)
+        // Position updates can arrive more often than compass updates. Keep the
+        // last committed heading until the sensor has turned far enough and the
+        // publish interval has elapsed, rather than sending compass wobble with
+        // every GPS fix.
+        val heading = if (canPublishHeading) measuredHeading else lastPublishedHeadingDegrees
         val heartbeatDue = !isNewGpsFix &&
             publishNow - lastSuccessfulPublishAtMs >= PUBLISH_INTERVAL_MS
 
@@ -321,9 +376,13 @@ class DriverLocationService : Service() {
         )
 
         lastSuccessfulPublishAtMs = System.currentTimeMillis()
-        if (isNewGpsFix) lastPublishedLocationTimestamp = sample.timestampEpochMs
-        if (heading != null) {
+        if (isNewGpsFix) {
+            lastPublishedLocationTimestamp = sample.timestampEpochMs
+            lastPublishedLocationPoint = sample.point
+        }
+        if (canPublishHeading && heading != null) {
             lastPublishedHeadingDegrees = heading
+            lastPublishedHeadingFromGps = usesGpsTravelHeading
             lastHeadingPublishedAtMs = publishNow
         }
         android.util.Log.d(
@@ -332,6 +391,12 @@ class DriverLocationService : Service() {
                 "lat=${sample.point.latitude} lon=${sample.point.longitude}",
         )
         updateNotification("Геопозиция передаётся пассажирам")
+    }
+
+    private fun distanceMeters(fromLatitude: Double, fromLongitude: Double, toLatitude: Double, toLongitude: Double): Double {
+        val result = FloatArray(1)
+        android.location.Location.distanceBetween(fromLatitude, fromLongitude, toLatitude, toLongitude, result)
+        return result[0].toDouble()
     }
 
     private suspend fun requireVerifiedDriver(): Driver {
@@ -349,7 +414,6 @@ class DriverLocationService : Service() {
         }
 
         val driver = driverSnapshot.get() ?: error("Driver profile not found")
-        check(driver.verified) { "Driver is not verified" }
         val routeId = driver.routeId ?: error("Driver route is not assigned yet")
         check(expectedDriverId == null || expectedDriverId == driver.userId) {
             "Authenticated user changed while the GPS service was running"
@@ -375,14 +439,27 @@ class DriverLocationService : Service() {
             android.util.Log.w(TAG, "Cannot persist an offline GPS fix before driver identity and route are known")
             return
         }
+        val now = System.currentTimeMillis()
+        val queuedPoint = lastQueuedLocationPoint
+        val movedMeters = queuedPoint?.let {
+            distanceMeters(it.latitude, it.longitude, sample.point.latitude, sample.point.longitude)
+        } ?: Double.POSITIVE_INFINITY
+        if (movedMeters < MIN_DRIVER_PUBLISH_MOVE_METERS &&
+            lastQueuedFixAtMs > 0L && now - lastQueuedFixAtMs < PUBLISH_INTERVAL_MS
+        ) return
         runCatching {
             pendingLocationQueue.enqueue(
                 driverId = driverId,
                 routeId = routeId,
                 sample = sample,
-                headingDegrees = latestHeadingDegrees,
-                nowEpochMs = System.currentTimeMillis(),
-            )
+            headingDegrees = latestGpsTravelHeadingDegrees ?: latestHeadingDegrees,
+                nowEpochMs = now,
+            ).also { accepted ->
+                if (accepted) {
+                    lastQueuedLocationPoint = sample.point
+                    lastQueuedFixAtMs = now
+                }
+            }
         }.onFailure { error ->
             android.util.Log.e(TAG, "Could not persist pending driver GPS fix", error)
         }
@@ -407,8 +484,12 @@ class DriverLocationService : Service() {
         val lastFix = batch.last()
         pendingLocationQueue.acknowledgeThrough(driver.userId, routeId, lastFix.sample.timestampEpochMs)
         lastPublishedLocationTimestamp = maxOf(lastPublishedLocationTimestamp, lastFix.sample.timestampEpochMs)
+        lastPublishedLocationPoint = lastFix.sample.point
+        lastQueuedLocationPoint = lastFix.sample.point
+        lastQueuedFixAtMs = System.currentTimeMillis()
         lastSuccessfulPublishAtMs = System.currentTimeMillis()
         lastPublishedHeadingDegrees = lastFix.headingDegrees
+        lastPublishedHeadingFromGps = if (lastFix.headingDegrees == null) null else latestGpsTravelHeadingDegrees != null
         lastHeadingPublishedAtMs = lastSuccessfulPublishAtMs
         android.util.Log.i(TAG, "Uploaded ${batch.size} queued GPS fixes for route $routeId")
     }
@@ -432,7 +513,17 @@ class DriverLocationService : Service() {
             driverSnapshot.set(null)
             driverSnapshotLoadedAt = 0L
             lastPublishedLocationTimestamp = 0L
+            lastPublishedLocationPoint = null
+            lastQueuedLocationPoint = null
+            lastQueuedFixAtMs = 0L
             lastAcceptedLocation = null
+            travelDirectionEstimator.reset()
+            latestHeadingDegrees = null
+            latestGpsTravelHeadingDegrees = null
+            lastPublishedHeadingDegrees = null
+            lastPublishedHeadingFromGps = null
+            lastHeadingPublishRequestAtMs = 0L
+            lastHeadingPublishedAtMs = 0L
         }
     }
 
@@ -478,7 +569,15 @@ class DriverLocationService : Service() {
         locationStreamJob = null
         headingJob?.cancel()
         headingJob = null
+        travelDirectionJob?.cancel()
+        travelDirectionJob = null
         latestHeadingDegrees = null
+        latestGpsTravelHeadingDegrees = null
+        lastPublishedHeadingDegrees = null
+        lastPublishedHeadingFromGps = null
+        lastHeadingPublishRequestAtMs = 0L
+        lastHeadingPublishedAtMs = 0L
+        travelDirectionEstimator.reset()
     }
 
     override fun onDestroy() {
@@ -500,10 +599,14 @@ class DriverLocationService : Service() {
         private const val PENDING_LOCATION_FILE = "pending_driver_gps.json"
         private const val DRIVER_REFRESH_MS = 30_000L
         private const val PUBLISH_INTERVAL_MS = 10_000L
-        private const val HEADING_CHANGE_THRESHOLD_DEGREES = 4f
-        private const val HEADING_PUBLISH_MIN_INTERVAL_MS = 1_000L
+        private const val HEADING_CHANGE_THRESHOLD_DEGREES = 10f
+        private const val HEADING_PUBLISH_MIN_INTERVAL_MS = 1_500L
+        // locationSamples() already rejects noisy fixes and confirms a coherent
+        // path. Do not add another 5 m dead zone here: it made accepted GPS
+        // movement wait for a later heartbeat before passengers saw the bus.
+        private const val MIN_DRIVER_PUBLISH_MOVE_METERS = 1.0
         private const val MAX_REUSABLE_FIX_AGE_MS = 3 * 60 * 1_000L
-        private const val MAX_HEARTBEAT_FIX_AGE_MS = 20_000L
+        private const val MAX_HEARTBEAT_FIX_AGE_MS = 90_000L
         private const val MAX_BATCHED_LOCATION_FIXES = 100
         private const val TAG = "SafarDriverGPS"
         fun start(context: Context, driverId: String? = null, routeId: String? = null) {

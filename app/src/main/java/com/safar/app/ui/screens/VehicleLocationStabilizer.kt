@@ -53,7 +53,10 @@ internal class VehicleLocationStabilizer(
         } else {
             val elapsedSeconds = (
                 (rawLocation.timestampEpochMs - previous.timestampEpochMs) / 1000.0
-            ).coerceIn(0.5, 10.0)
+            // Keep the real fix gap. Clamping it to 10 seconds made a valid
+            // update after a brief realtime outage look like an impossible
+            // jump, so the marker lagged behind and then caught up abruptly.
+            ).coerceIn(0.5, 30.0)
 
             // Allow normal movement, but prevent one bad GPS update from
             // teleporting the marker an implausibly large distance.

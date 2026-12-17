@@ -12,6 +12,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import android.os.SystemClock
 import com.safar.app.data.location.AndroidLocationProvider
+import com.safar.app.data.location.GpsDiagnosticLog
 import com.safar.app.data.realtime.RealtimeRetryPolicy
 import com.safar.app.data.realtime.RealtimeTransport
 import com.safar.app.di.AppContainer
@@ -45,6 +46,11 @@ data class PassengerMapUiState(
     val activeVehicles: List<Vehicle> = emptyList(),
     val passengerLocation: GeoPoint? = null,
     val passengerLocationAccuracyMeters: Double? = null,
+    val passengerLocationRawSampleId: String? = null,
+    val passengerLocationFilterDecisionId: String? = null,
+    val passengerLocationFilterInstanceId: String? = null,
+    val passengerLocationFilterKind: String? = null,
+    val passengerLocationCoordinateSourceSampleId: String? = null,
     // Last map camera position. Used only as a fallback when Android has no GPS fix (for example on an emulator).
     val mapCenterLocation: GeoPoint? = GeoPoint(40.2829, 69.6228),
     val headingDegrees: Float? = null,
@@ -59,7 +65,7 @@ data class PassengerMapUiState(
     val loadingVehicles: Boolean = false,
     val error: String? = null,
     val locationPermissionRequired: Boolean = true,
-    // Vehicle the passenger is currently riding in (detected by proximity).
+    // Vehicle the passenger is currently riding in (confirmed by shared movement).
     // While set, the map shows one "you are in this vehicle" marker instead of
     // the vehicle icon + the passenger's blue dot, and the passenger stops
     // publishing a waiting location to drivers.
@@ -77,14 +83,21 @@ class PassengerMapViewModel(application: Application) : AndroidViewModel(applica
     val uiState: StateFlow<PassengerMapUiState> = _uiState.asStateFlow()
 
     private var locationJob: Job? = null
+    private var locationFixRetryJob: Job? = null
     private var vehicleRefreshJob: Job? = null
     private var vehicleLocationPollingJob: Job? = null
     private var realtimeJob: Job? = null
     private var passengerPublishJob: Job? = null
     @Volatile private var lastPassengerFixAtMs: Long = 0L
+    @Volatile private var lastVehicleRealtimeEventElapsedMs: Long = 0L
+    private var lastPassengerPublishedPoint: GeoPoint? = null
+    private var lastPassengerPublishedAtElapsedMs: Long = 0L
     private var boardingCandidateId: String? = null
     private var boardingCandidateSinceMs: Long = 0L
     private var boardingCandidateHits: Int = 0
+    private var boardingPassengerStart: GeoPoint? = null
+    private var boardingVehicleStart: GeoPoint? = null
+    private var boardingLeaveHits: Int = 0
     private var staleSweepJob: Job? = null
     private var headingJob: Job? = null
     private var locateRequestJob: Job? = null
@@ -245,6 +258,8 @@ class PassengerMapViewModel(application: Application) : AndroidViewModel(applica
 
     fun selectRoute(route: Route) {
         val oldRouteId = _uiState.value.selectedRoute?.id
+        lastPassengerPublishedPoint = null
+        lastPassengerPublishedAtElapsedMs = 0L
         _uiState.value = _uiState.value.copy(
             selectedRoute = route,
             recentRoutes = buildList {
@@ -273,6 +288,32 @@ class PassengerMapViewModel(application: Application) : AndroidViewModel(applica
         } else {
             switchRealtime(route.id)
         }
+    }
+
+    /** Refresh immediately whenever the passenger returns to the map tab. */
+    fun refreshSelectedRoute() {
+        val route = _uiState.value.selectedRoute ?: return
+        loadVehicles(route)
+        if (vehicleLocationPollingJob?.isActive != true) startVehicleLocationPolling(route.id)
+        if (realtimeJob?.isActive != true) switchRealtime(route.id)
+    }
+
+    fun selectFavoriteVehicle(route: Route, vehicle: Vehicle) {
+        if (!vehicle.active || vehicle.currentLocation == null || vehicle.routeId != route.id) return
+
+        selectRoute(route)
+        val state = _uiState.value
+        val nearest = (state.passengerLocation ?: state.mapCenterLocation)?.let { point ->
+            NearestVehicleCalculator.findNearest(point, listOf(vehicle))
+        }
+        _uiState.value = state.copy(
+            activeVehicles = listOf(vehicle),
+            nearestVehicle = vehicle,
+            nearestVehicleDistanceMeters = nearest?.distanceMeters,
+            nearestVehicleEtaMinutes = nearest?.etaMinutes,
+            nearestVehicleRequestId = state.nearestVehicleRequestId + 1L,
+            nearestVehicleTrackingEnabled = true,
+        )
     }
 
     private fun loadVehicles(route: Route) {
@@ -312,12 +353,16 @@ class PassengerMapViewModel(application: Application) : AndroidViewModel(applica
         vehicleLocationPollingJob?.cancel()
         vehicleLocationPollingJob = viewModelScope.launch {
             while (isActive && _uiState.value.selectedRoute?.id == routeId) {
-                // Route selection already performs an immediate initial fetch.
-                // Let Realtime carry live movement and use polling as recovery.
-                delay(VEHICLE_POLL_INTERVAL_MS)
+                // Realtime is the normal live path. If no vehicle event has
+                // arrived recently, poll more often so a silent/broken channel
+                // cannot leave the passenger map 30 seconds behind.
+                val connection = realtimeTransport.connectionState.value
+                val realtimeIsFresh = connection.routeId == routeId && connection.subscribed &&
+                    SystemClock.elapsedRealtime() - lastVehicleRealtimeEventElapsedMs < REALTIME_RECENT_EVENT_MS
+                delay(if (realtimeIsFresh) VEHICLE_POLL_INTERVAL_MS else VEHICLE_RECOVERY_POLL_INTERVAL_MS)
                 if (!isActive || _uiState.value.selectedRoute?.id != routeId) break
                 try {
-                    val vehicles = withTimeout(BACKEND_REQUEST_TIMEOUT_MS) {
+                    val vehicles = withTimeout(VEHICLE_POLL_TIMEOUT_MS) {
                         vehicleRepository.getActiveVehiclesForRoute(routeId)
                     }
                     val active = freshVehicles(vehicles)
@@ -402,24 +447,38 @@ class PassengerMapViewModel(application: Application) : AndroidViewModel(applica
         passengerPublishJob = viewModelScope.launch {
             while (isActive && _uiState.value.selectedRoute?.id == routeId) {
                 val now = System.currentTimeMillis()
+                val nowElapsed = SystemClock.elapsedRealtime()
                 val state = _uiState.value
                 val point = state.passengerLocation
                 if (state.boardedVehicleId == null &&
                     !state.locationPermissionRequired && point != null && lastPassengerFixAtMs > 0L &&
                     state.passengerLocationAccuracyMeters?.let { it <= LOCATION_BROADCAST_MAX_ACCURACY_METERS } == true &&
                     now - lastPassengerFixAtMs in 0L..PASSENGER_FIX_MAX_AGE_MS) {
-                    runCatching {
-                        realtimeTransport.sendPassengerLocation(
-                            routeId = routeId,
-                            latitude = point.latitude,
-                            longitude = point.longitude,
-                            recordedAtIso = Instant.ofEpochMilli(now).toString(),
-                        )
-                    }.onFailure { error ->
-                        android.util.Log.w("SafarPassenger", "Location broadcast failed", error)
+                    val lastPoint = lastPassengerPublishedPoint
+                    val elapsedSincePublish = nowElapsed - lastPassengerPublishedAtElapsedMs
+                    val movedEnough = lastPoint == null ||
+                        distanceMeters(point, lastPoint.latitude, lastPoint.longitude) >= PASSENGER_PUBLISH_MOVE_METERS
+                    val shouldPublish = lastPassengerPublishedAtElapsedMs == 0L ||
+                        (movedEnough && elapsedSincePublish >= PASSENGER_PUBLISH_MIN_INTERVAL_MS) ||
+                        elapsedSincePublish >= PASSENGER_PUBLISH_HEARTBEAT_MS
+                    if (shouldPublish) {
+                        val sent = runCatching {
+                            realtimeTransport.sendPassengerLocation(
+                                routeId = routeId,
+                                latitude = point.latitude,
+                                longitude = point.longitude,
+                                recordedAtIso = Instant.ofEpochMilli(now).toString(),
+                            )
+                        }.onFailure { error ->
+                            android.util.Log.w("SafarPassenger", "Location broadcast failed", error)
+                        }.isSuccess
+                        if (sent) {
+                            lastPassengerPublishedPoint = point
+                            lastPassengerPublishedAtElapsedMs = nowElapsed
+                        }
                     }
                 }
-                delay(PASSENGER_BROADCAST_INTERVAL_MS)
+                delay(PASSENGER_PUBLISH_CHECK_INTERVAL_MS)
             }
         }
     }
@@ -446,6 +505,7 @@ class PassengerMapViewModel(application: Application) : AndroidViewModel(applica
     private fun applyRealtimeEvent(vehicleId: String, routeId: String, location: VehicleLocation?) {
         val selectedRoute = _uiState.value.selectedRoute ?: return
         if (selectedRoute.id != routeId) return
+        lastVehicleRealtimeEventElapsedMs = SystemClock.elapsedRealtime()
 
         // A realtime event is emitted by the database after a successful GPS write;
         // trust the server timestamp rather than comparing clocks on two devices.
@@ -601,6 +661,8 @@ class PassengerMapViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun onLocationPermissionResult(granted: Boolean) {
+        GpsDiagnosticLog.recordEnvironment(getApplication(), "passenger_permission_result")
+        GpsDiagnosticLog.recordEvent(getApplication(), "gps", "permission_result", "granted=$granted")
         _uiState.value = _uiState.value.copy(locationPermissionRequired = !granted)
         if (granted) {
             startLocationUpdates()
@@ -610,6 +672,11 @@ class PassengerMapViewModel(application: Application) : AndroidViewModel(applica
             _uiState.value = _uiState.value.copy(
                 passengerLocation = null,
                 passengerLocationAccuracyMeters = null,
+                passengerLocationRawSampleId = null,
+                passengerLocationFilterDecisionId = null,
+                passengerLocationFilterInstanceId = null,
+                passengerLocationFilterKind = null,
+                passengerLocationCoordinateSourceSampleId = null,
             )
             _uiState.value.selectedRoute?.id?.let { routeId ->
                 viewModelScope.launch { runCatching { realtimeTransport.removePassengerLocation(routeId) } }
@@ -619,6 +686,8 @@ class PassengerMapViewModel(application: Application) : AndroidViewModel(applica
 
     fun refreshLocationPermissionState() {
         val granted = hasLocationPermission()
+        GpsDiagnosticLog.recordEnvironment(getApplication(), "passenger_permission_state_refresh")
+        GpsDiagnosticLog.recordEvent(getApplication(), "gps", "permission_state", "location_permission_granted=$granted")
         _uiState.value = _uiState.value.copy(locationPermissionRequired = !granted)
         if (granted) {
             startLocationUpdates()
@@ -628,6 +697,11 @@ class PassengerMapViewModel(application: Application) : AndroidViewModel(applica
             _uiState.value = _uiState.value.copy(
                 passengerLocation = null,
                 passengerLocationAccuracyMeters = null,
+                passengerLocationRawSampleId = null,
+                passengerLocationFilterDecisionId = null,
+                passengerLocationFilterInstanceId = null,
+                passengerLocationFilterKind = null,
+                passengerLocationCoordinateSourceSampleId = null,
             )
             _uiState.value.selectedRoute?.id?.let { routeId ->
                 viewModelScope.launch { runCatching { realtimeTransport.removePassengerLocation(routeId) } }
@@ -637,22 +711,34 @@ class PassengerMapViewModel(application: Application) : AndroidViewModel(applica
 
     private fun startLocationUpdates() {
         if (locationJob?.isActive == true) return
-        requestCurrentLocation(centerCamera = false)
+        GpsDiagnosticLog.recordEvent(getApplication(), "gps", "passenger_location_collection_started", "permission_granted=${hasLocationPermission()}")
+        startLocationFixRecovery()
         locationJob = viewModelScope.launch {
             try {
-                locationProvider.displayLocationSamples().collectLatest { sample ->
+                locationProvider.displayLocationSamples(deviceType = "passenger").collectLatest { sample ->
+                    val receivedElapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
                     val point = sample.point
                     lastPassengerFixAtMs = System.currentTimeMillis()
                     _uiState.value = _uiState.value.copy(
                         passengerLocation = point,
                         passengerLocationAccuracyMeters = sample.accuracyMeters,
+                        passengerLocationRawSampleId = sample.diagnosticInputSampleId,
+                        passengerLocationFilterDecisionId = sample.diagnosticFilterDecisionId,
+                        passengerLocationFilterInstanceId = sample.diagnosticFilterInstanceId,
+                        passengerLocationFilterKind = sample.diagnosticFilterKind,
+                        passengerLocationCoordinateSourceSampleId = sample.diagnosticCoordinateSourceSampleId,
+                    )
+                    GpsDiagnosticLog.recordViewModelUpdate(
+                        getApplication(), "passenger", point, sample,
+                        receivedElapsedRealtimeNanos, SystemClock.elapsedRealtimeNanos(),
                     )
                     if (_uiState.value.nearestVehicleTrackingEnabled) updateNearestVehicle(point, _uiState.value.activeVehicles)
                     updateBoardingState(point, sample.accuracyMeters)
                 }
             } catch (error: CancellationException) {
                 throw error
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                GpsDiagnosticLog.recordEvent(getApplication(), "gps", "passenger_location_collection_failed", "class=${error.javaClass.name}; message=${error.message}")
                 locationJob = null
                 delay(1_000L)
                 if (hasLocationPermission()) startLocationUpdates()
@@ -671,23 +757,57 @@ class PassengerMapViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
+    /** Keep requesting a one-shot fix until Android actually yields the first dot. */
+    private fun startLocationFixRecovery() {
+        if (locationFixRetryJob?.isActive == true) return
+        locationFixRetryJob = viewModelScope.launch {
+            while (hasLocationPermission() && _uiState.value.passengerLocation == null) {
+                GpsDiagnosticLog.recordEvent(getApplication(), "gps", "passenger_fix_retry", "reason=no_first_fix; next_request_in_ms=15000")
+                requestCurrentLocation(centerCamera = false)
+                delay(15_000L)
+            }
+            locationFixRetryJob = null
+        }
+    }
+
     private fun stopLocationUpdates() {
+        GpsDiagnosticLog.recordEvent(getApplication(), "gps", "passenger_location_collection_stopped", "permission_granted=${hasLocationPermission()}")
         locationJob?.cancel()
         locationJob = null
+        locationFixRetryJob?.cancel()
+        locationFixRetryJob = null
         headingJob?.cancel()
         headingJob = null
         locateRequestJob?.cancel()
     }
 
     private fun requestCurrentLocation(centerCamera: Boolean) {
-        if (!hasLocationPermission()) return
+        if (!hasLocationPermission()) {
+            GpsDiagnosticLog.recordEvent(getApplication(), "gps", "passenger_one_shot_skipped", "reason=permission_not_granted")
+            return
+        }
+        GpsDiagnosticLog.recordEnvironment(getApplication(), "passenger_one_shot_request")
+        GpsDiagnosticLog.recordEvent(getApplication(), "gps", "passenger_one_shot_requested", "center_camera=$centerCamera")
         locationProvider.currentDisplayLocationSample { sample ->
+            GpsDiagnosticLog.recordEvent(
+                getApplication(), "gps", "passenger_one_shot_result", "fix_present=${sample != null}; center_camera=$centerCamera; provider=${sample?.provider}",
+            )
             if (sample != null) {
+                val receivedElapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
                 lastPassengerFixAtMs = System.currentTimeMillis()
                 _uiState.value = _uiState.value.copy(
                     passengerLocation = sample.point,
                     passengerLocationAccuracyMeters = sample.accuracyMeters,
+                    passengerLocationRawSampleId = sample.diagnosticInputSampleId,
+                    passengerLocationFilterDecisionId = sample.diagnosticFilterDecisionId,
+                    passengerLocationFilterInstanceId = sample.diagnosticFilterInstanceId,
+                    passengerLocationFilterKind = sample.diagnosticFilterKind,
+                    passengerLocationCoordinateSourceSampleId = sample.diagnosticCoordinateSourceSampleId,
                     locateRequestId = if (centerCamera) _uiState.value.locateRequestId + 1L else _uiState.value.locateRequestId,
+                )
+                GpsDiagnosticLog.recordViewModelUpdate(
+                    getApplication(), "passenger", sample.point, sample,
+                    receivedElapsedRealtimeNanos, SystemClock.elapsedRealtimeNanos(),
                 )
             }
         }
@@ -723,48 +843,84 @@ class PassengerMapViewModel(application: Application) : AndroidViewModel(applica
     }
 
     /**
-     * Detects that the passenger is riding in a vehicle: the passenger's GPS
-     * fix stays within [BOARD_DISTANCE_METERS] of the same active vehicle for
-     * several consecutive fixes over [BOARD_CONFIRM_MS]. Leaving is detected
-     * with a larger hysteresis distance so GPS jitter does not flicker the UI.
+     * Confirms boarding only after passenger and vehicle move together while
+     * remaining close. This avoids treating a passenger waiting at a stop as
+     * boarded just because a bus is nearby. Leaving uses several far fixes to
+     * avoid flicker from normal GPS error.
      */
     private fun updateBoardingState(point: GeoPoint, accuracyMeters: Double?) {
         val state = _uiState.value
         val vehicles = state.activeVehicles
         val boardedId = state.boardedVehicleId
         if (boardedId != null) {
+            if (accuracyMeters == null || accuracyMeters > BOARD_MAX_ACCURACY_METERS) {
+                boardingLeaveHits = 0
+                return
+            }
             val boardedLocation = vehicles.firstOrNull { it.id == boardedId }?.currentLocation
-            if (boardedLocation == null ||
+            val isFar = boardedLocation != null &&
                 distanceMeters(point, boardedLocation.latitude, boardedLocation.longitude) > LEAVE_DISTANCE_METERS
-            ) {
+            boardingLeaveHits = if (isFar) boardingLeaveHits + 1 else 0
+            if (boardingLeaveHits >= BOARD_LEAVE_FIXES) {
                 _uiState.value = state.copy(boardedVehicleId = null)
+                boardingLeaveHits = 0
                 resetBoardingCandidate()
+                lastPassengerPublishedPoint = null
+                lastPassengerPublishedAtElapsedMs = 0L
+                state.selectedRoute?.id?.let(::startPassengerLocationPublishing)
             }
             return
         }
-        if (accuracyMeters != null && accuracyMeters > BOARD_MAX_ACCURACY_METERS) {
+        if (accuracyMeters == null || accuracyMeters > BOARD_MAX_ACCURACY_METERS) {
             resetBoardingCandidate()
             return
         }
         val closest = vehicles
             .mapNotNull { vehicle ->
-                vehicle.currentLocation?.let { vehicle.id to distanceMeters(point, it.latitude, it.longitude) }
+                vehicle.currentLocation?.let { vehicle to distanceMeters(point, it.latitude, it.longitude) }
             }
             .minByOrNull { it.second }
         if (closest == null || closest.second > BOARD_DISTANCE_METERS) {
             resetBoardingCandidate()
             return
         }
+        val vehiclePoint = GeoPoint(closest.first.currentLocation!!.latitude, closest.first.currentLocation!!.longitude)
         val now = SystemClock.elapsedRealtime()
-        if (boardingCandidateId != closest.first) {
-            boardingCandidateId = closest.first
+        if (boardingCandidateId != closest.first.id) {
+            boardingCandidateId = closest.first.id
             boardingCandidateSinceMs = now
             boardingCandidateHits = 1
+            boardingPassengerStart = point
+            boardingVehicleStart = vehiclePoint
+            return
+        }
+        val passengerStart = boardingPassengerStart
+        val vehicleStart = boardingVehicleStart
+        if (passengerStart == null || vehicleStart == null) {
+            resetBoardingCandidate()
+            return
+        }
+        val passengerMove = movementVectorMeters(passengerStart, point)
+        val vehicleMove = movementVectorMeters(vehicleStart, vehiclePoint)
+        val passengerDistance = kotlin.math.hypot(passengerMove.first, passengerMove.second)
+        val vehicleDistance = kotlin.math.hypot(vehicleMove.first, vehicleMove.second)
+        val alignment = if (passengerDistance > 0.1 && vehicleDistance > 0.1) {
+            (passengerMove.first * vehicleMove.first + passengerMove.second * vehicleMove.second) /
+                (passengerDistance * vehicleDistance)
+        } else -1.0
+        if (passengerDistance < BOARD_PASSENGER_MOVE_METERS ||
+            vehicleDistance < BOARD_VEHICLE_MOVE_METERS || alignment < BOARD_MIN_MOVEMENT_ALIGNMENT
+        ) {
+            // Keep the original baseline while the vehicle is still stationary at a stop.
             return
         }
         boardingCandidateHits += 1
         if (boardingCandidateHits >= BOARD_MIN_FIXES && now - boardingCandidateSinceMs >= BOARD_CONFIRM_MS) {
-            _uiState.value = state.copy(boardedVehicleId = closest.first)
+            _uiState.value = state.copy(boardedVehicleId = closest.first.id)
+            // Cancel an in-flight location send before removing the wait marker,
+            // so a late retry cannot make this passenger reappear at the stop.
+            passengerPublishJob?.cancel()
+            passengerPublishJob = null
             // Remove the waiting marker so drivers no longer see this passenger.
             state.selectedRoute?.id?.let { routeId ->
                 viewModelScope.launch { runCatching { realtimeTransport.removePassengerLocation(routeId) } }
@@ -776,6 +932,15 @@ class PassengerMapViewModel(application: Application) : AndroidViewModel(applica
         boardingCandidateId = null
         boardingCandidateSinceMs = 0L
         boardingCandidateHits = 0
+        boardingPassengerStart = null
+        boardingVehicleStart = null
+    }
+
+    private fun movementVectorMeters(from: GeoPoint, to: GeoPoint): Pair<Double, Double> {
+        val latitudeScale = 111_320.0
+        val longitudeScale = latitudeScale * kotlin.math.cos(Math.toRadians(from.latitude))
+        return ((to.longitude - from.longitude) * longitudeScale) to
+            ((to.latitude - from.latitude) * latitudeScale)
     }
 
     private fun distanceMeters(point: GeoPoint, latitude: Double, longitude: Double): Double {
@@ -801,17 +966,27 @@ class PassengerMapViewModel(application: Application) : AndroidViewModel(applica
             ContextCompat.checkSelfPermission(getApplication(), Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
     private companion object {
         const val BACKEND_REQUEST_TIMEOUT_MS = 15_000L
-        const val VEHICLE_POLL_INTERVAL_MS = 10_000L
+        const val VEHICLE_POLL_INTERVAL_MS = 15_000L
+        const val VEHICLE_RECOVERY_POLL_INTERVAL_MS = 5_000L
+        const val VEHICLE_POLL_TIMEOUT_MS = 8_000L
+        const val REALTIME_RECENT_EVENT_MS = 10_000L
         const val STALE_SWEEP_INTERVAL_MS = 5_000L
-        const val PASSENGER_BROADCAST_INTERVAL_MS = 5_000L
+        const val PASSENGER_PUBLISH_CHECK_INTERVAL_MS = 1_000L
+        const val PASSENGER_PUBLISH_MIN_INTERVAL_MS = 2_000L
+        const val PASSENGER_PUBLISH_HEARTBEAT_MS = 20_000L
+        const val PASSENGER_PUBLISH_MOVE_METERS = 5.0
         const val PASSENGER_FIX_MAX_AGE_MS = 15_000L
         const val LOCATION_BROADCAST_MAX_ACCURACY_METERS = 20.0
         const val REALTIME_SDK_RECOVERY_GRACE_MS = 20_000L
         const val REALTIME_STABLE_RESET_MS = 120_000L
-        const val BOARD_DISTANCE_METERS = 30.0
-        const val LEAVE_DISTANCE_METERS = 70.0
+        const val BOARD_DISTANCE_METERS = 20.0
+        const val LEAVE_DISTANCE_METERS = 35.0
         const val BOARD_MAX_ACCURACY_METERS = 35.0
         const val BOARD_MIN_FIXES = 3
-        const val BOARD_CONFIRM_MS = 20_000L
+        const val BOARD_CONFIRM_MS = 3_000L
+        const val BOARD_PASSENGER_MOVE_METERS = 4.0
+        const val BOARD_VEHICLE_MOVE_METERS = 6.0
+        const val BOARD_MIN_MOVEMENT_ALIGNMENT = 0.35
+        const val BOARD_LEAVE_FIXES = 3
     }
 }

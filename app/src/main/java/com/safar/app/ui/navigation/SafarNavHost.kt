@@ -1,9 +1,18 @@
 package com.safar.app.ui.navigation
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
@@ -23,8 +32,28 @@ fun SafarNavHost(
     viewModel: OnboardingViewModel = viewModel(),
 ) {
     val state by viewModel.state.collectAsState()
+    val context = LocalContext.current
+    var driverPermissionsRequested by remember { mutableStateOf(false) }
+    val foregroundLocationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { }
     LaunchedEffect(state.completed, state.role) {
         if (state.completed) {
+            if (state.role == UserRole.DRIVER && !driverPermissionsRequested) {
+                driverPermissionsRequested = true
+                val foregroundGranted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                ) == PackageManager.PERMISSION_GRANTED || ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!foregroundGranted) {
+                    foregroundLocationLauncher.launch(
+                        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                    )
+                }
+            }
             val destination = if (state.role == UserRole.DRIVER) {
                 SafarDestination.DriverMain.route
             } else {
@@ -80,7 +109,6 @@ fun SafarNavHost(
                 onNameChange = viewModel::setName,
                 onPhoneChange = viewModel::setPhone,
                 onVehicleChange = {},
-                isLoginMode = state.isLoginMode,
                 onLoginModeChange = viewModel::setLoginMode,
                 onContinue = {
                     viewModel.completeOnboarding()
@@ -99,13 +127,13 @@ fun SafarNavHost(
                 onNameChange = viewModel::setName,
                 onPhoneChange = viewModel::setPhone,
                 onVehicleChange = viewModel::setVehicleIdentifier,
+                onLoginModeChange = viewModel::setLoginMode,
                 driverRoutes = state.driverRoutes,
                 selectedRouteId = state.selectedRouteId,
                 routesLoading = state.routesLoading,
                 routesError = state.routesError,
                 onRouteSelected = { route -> viewModel.setSelectedRoute(route.id) },
-                isLoginMode = state.isLoginMode,
-                onLoginModeChange = viewModel::setLoginMode,
+                onRetryRoutes = viewModel::loadDriverRoutes,
                 onContinue = {
                     viewModel.completeOnboarding()
                 },

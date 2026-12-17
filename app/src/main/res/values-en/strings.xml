@@ -14,7 +14,9 @@
     <string name="driver_role_subtitle">Share your location and help passengers</string>
     <string name="passenger_registration_title">Passenger registration</string>
     <string name="driver_registration_title">Driver registration</string>
+    <string name="login_title">Log in to Safar</string>
     <string name="registration_subtitle">Enter your details to continue</string>
+    <string name="login_subtitle">Enter the details you used when registering</string>
     <string name="name_label">Name</string>
     <string name="phone_label">Phone number</string>
     <string name="vehicle_identifier_label">Vehicle number</string>
@@ -22,6 +24,11 @@
     <string name="complete_required_fields">Complete all required fields</string>
     <string name="registration_failed">Registration failed. Check your internet connection and try again.</string>
     <string name="registration_in_progress">Registering...</string>
+    <string name="register_button">Register</string>
+    <string name="login_button">Log in</string>
+    <string name="login_in_progress">Logging in...</string>
+    <string name="switch_to_login">Already have a profile? Log in</string>
+    <string name="switch_to_registration">New here? Register</string>
 
     <string name="nav_map">Map</string>
     <string name="nav_favorites">Favorites</string>
@@ -29,6 +36,7 @@
     <string name="nav_home">Home</string>
     <string name="nav_statistics">Statistics</string>
     <string name="route_search_hint">Search route (e.g. 15)</string>
+    <string name="route_picker_search_hint">Search routes</string>
     <string name="current_location">Your location</string>
     <string name="selected_route_label">Route %1$s</string>
     <string name="nearest_transport">Nearest transport</string>
@@ -36,6 +44,7 @@
     <string name="route_picker_title">Choose a route</string>
     <string name="recent_routes">Recent</string>
     <string name="all_routes">All routes</string>
+    <string name="route_vehicle_count">Minibuses on route: %1$d</string>
 
     <string name="favorites_title">Favorites</string>
     <string name="favorites_subtitle">Your favorite vehicles for quick access</string>
@@ -50,13 +59,22 @@
     <string name="edit_profile">Edit details</string>
     <string name="notifications">Notifications</string>
     <string name="language_label">Language</string>
+    <string name="theme_label">Theme</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
+    <string name="theme_selection_title">Choose theme</string>
+    <string name="notifications_enabled">On</string>
+    <string name="notifications_disabled">Off</string>
+    <string name="notification_permission_title">Allow notifications</string>
+    <string name="notification_permission_message">Android must allow notifications before the app can show them. You can enable permission in the app settings.</string>
+    <string name="favorite_vehicle_active">Active</string>
+    <string name="favorite_vehicle_inactive">Inactive</string>
     <string name="help">Help</string>
     <string name="about_app">About the app</string>
     <string name="logout">Log out</string>
     <string name="vehicle_label">Vehicle</string>
     <string name="route_label">Route</string>
     <string name="driver_route_label">Route number</string>
-    <string name="driver_verification">Driver verification</string>
     <string name="coming_later">Later</string>
 
     <string name="driver_home_title">Driver cabinet</string>
@@ -65,10 +83,10 @@
     <string name="driver_routes_empty">No routes are available yet</string>
     <string name="driver_route_locked">The route cannot be changed during the current work session</string>
     <string name="driver_home_subtitle">Manage your work session</string>
-    <string name="work_not_started">Ready to work</string>
-    <string name="work_active">Work in progress</string>
+    <string name="work_not_started">Ready for route</string>
+    <string name="work_active">Route in progress</string>
     <string name="work_paused">Paused</string>
-    <string name="work_finished">Session finished</string>
+    <string name="work_finished">Route finished</string>
     <string name="work_session_label">Current session</string>
     <string name="work_distance">Distance</string>
     <string name="work_route">Route</string>
@@ -78,7 +96,7 @@
     <string name="continue_work">Continue</string>
     <string name="finish_work">Finish</string>
     <string name="start_new_work">New session</string>
-    <string name="work_finished_message">Work session finished</string>
+    <string name="work_finished_message">Route finished</string>
 
     <string name="statistics_title">Statistics</string>
     <string name="period_7_days">7 days</string>
@@ -101,7 +119,7 @@
     <string name="no_active_transport">No active transport</string>
     <string name="no_active_transport_detail">There is no active transport on this route right now.</string>
     <string name="routes_loading">Loading routes…</string>
-    <string name="routes_load_error">Could not load routes. Check your connection.</string>
+    <string name="routes_load_error">Could not load routes. Please try again.</string>
     <string name="route_ready">Route path available</string>
     <string name="route_path_unavailable">Route path is not available yet</string>
     <string name="retry">Retry</string>
@@ -118,15 +136,10 @@
     <string name="saving">Saving…</string>
     <string name="cancel">Cancel</string>
     <string name="ok">OK</string>
-    <string name="verified">Verified</string>
-    <string name="not_verified">Not verified</string>
-    <string name="driver_pending_approval">Your profile is awaiting administrator approval. Work sessions and location sharing are unavailable for now.</string>
-    <string name="notifications_info">Notification settings will be available in a later MVP version.</string>
     <string name="help_info">If the map or data does not load, check your connection and tap Retry.</string>
     <string name="about_info">Safar is an app for tracking city transport.</string>
-    <string name="driver_verification_info">Verification status comes from the Supabase profile of the driver.</string>
     <string name="statistics_empty_title">Not enough data</string>
-    <string name="statistics_empty_subtitle">Finish a work session to see statistics.</string>
+    <string name="statistics_empty_subtitle">Complete a work trip to see statistics.</string>
     <string name="statistics_sessions_count">Work sessions: %1$d</string>
     <string name="favorites_load_more">Load more</string>
     <string name="statistics_load_more">Load more sessions</string>
@@ -148,7 +161,6 @@
     <string name="background_location_later">Later</string>
     <string name="background_location_needed">Allow location "All the time" for background tracking</string>
     <string name="open_settings">Open settings</string>
-    <string name="notifications_enabled">Notifications are enabled.</string>
     <string name="notifications_denied">Notifications are disabled. You can enable them in Android settings.</string>
     <!-- Vehicle info on the passenger map -->
     <string name="vehicle_info_title">Vehicle %1$s</string>
@@ -164,7 +176,4 @@
     <!-- Login -->
     <string name="auth_mode_register">Sign up</string>
     <string name="auth_mode_login">Log in</string>
-    <string name="login_subtitle">Enter the details you registered with</string>
-    <string name="login_button">Log in</string>
-    <string name="login_in_progress">Logging in…</string>
 </resources>

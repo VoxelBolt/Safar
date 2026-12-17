@@ -14,7 +14,9 @@
     <string name="driver_role_subtitle">Передавайте своё местоположение и помогайте людям</string>
     <string name="passenger_registration_title">Регистрация пассажира</string>
     <string name="driver_registration_title">Регистрация водителя</string>
+    <string name="login_title">Вход в Safar</string>
     <string name="registration_subtitle">Заполните данные, чтобы продолжить</string>
+    <string name="login_subtitle">Введите данные, указанные при регистрации</string>
     <string name="name_label">Имя</string>
     <string name="phone_label">Номер телефона</string>
     <string name="vehicle_identifier_label">Номер транспорта</string>
@@ -23,6 +25,11 @@
     <string name="complete_required_fields">Заполните все обязательные поля</string>
     <string name="registration_failed">Не удалось зарегистрироваться. Проверьте интернет-соединение и попробуйте снова.</string>
     <string name="registration_in_progress">Регистрация...</string>
+    <string name="register_button">Зарегистрироваться</string>
+    <string name="login_button">Войти</string>
+    <string name="login_in_progress">Вход...</string>
+    <string name="switch_to_login">Уже есть профиль? Войти</string>
+    <string name="switch_to_registration">Нет профиля? Зарегистрироваться</string>
 
     <string name="nav_map">Карта</string>
     <string name="nav_favorites">Избранные</string>
@@ -30,6 +37,7 @@
     <string name="nav_home">Главная</string>
     <string name="nav_statistics">Статистика</string>
     <string name="route_search_hint">Поиск маршрута (например, 15)</string>
+    <string name="route_picker_search_hint">Поиск маршрутов</string>
     <string name="current_location">Ваше местоположение</string>
     <string name="selected_route_label">Маршрут %1$s</string>
     <string name="nearest_transport">Ближайший транспорт</string>
@@ -37,6 +45,7 @@
     <string name="route_picker_title">Выбор маршрута</string>
     <string name="recent_routes">Недавние</string>
     <string name="all_routes">Все маршруты</string>
+    <string name="route_vehicle_count">Количество маршруток: %1$d</string>
 
     <string name="favorites_title">Избранные</string>
     <string name="favorites_subtitle">Ваши любимые маршрутки для быстрого доступа</string>
@@ -51,12 +60,21 @@
     <string name="edit_profile">Редактировать данные</string>
     <string name="notifications">Уведомления</string>
     <string name="language_label">Язык</string>
+    <string name="theme_label">Тема</string>
+    <string name="theme_light">Светлая</string>
+    <string name="theme_dark">Тёмная</string>
+    <string name="theme_selection_title">Выбор темы</string>
+    <string name="notifications_enabled">Включены</string>
+    <string name="notifications_disabled">Выключены</string>
+    <string name="notification_permission_title">Разрешите уведомления</string>
+    <string name="notification_permission_message">Без разрешения Android приложение не сможет показывать уведомления. Вы можете включить разрешение в настройках приложения.</string>
+    <string name="favorite_vehicle_active">Активен</string>
+    <string name="favorite_vehicle_inactive">Не активен</string>
     <string name="help">Помощь</string>
     <string name="about_app">О приложении</string>
     <string name="logout">Выйти</string>
     <string name="vehicle_label">Транспортное средство</string>
     <string name="route_label">Маршрут</string>
-    <string name="driver_verification">Проверка водителя</string>
     <string name="coming_later">Позже</string>
 
     <string name="driver_home_title">Кабинет водителя</string>
@@ -65,10 +83,10 @@
     <string name="driver_route_title">Рабочий маршрут</string>
     <string name="driver_routes_empty">Доступных маршрутов пока нет</string>
     <string name="driver_route_locked">Маршрут нельзя изменить во время текущей рабочей сессии</string>
-    <string name="work_not_started">Готов к работе</string>
-    <string name="work_active">Работа идёт</string>
+    <string name="work_not_started">Готов к рейсу</string>
+    <string name="work_active">Рейс идет</string>
     <string name="work_paused">Пауза</string>
-    <string name="work_finished">Сессия завершена</string>
+    <string name="work_finished">Рейс завершен</string>
     <string name="work_session_label">Текущая сессия</string>
     <string name="work_distance">Пройдено</string>
     <string name="work_route">Маршрут</string>
@@ -78,7 +96,7 @@
     <string name="continue_work">Продолжить</string>
     <string name="finish_work">Завершить</string>
     <string name="start_new_work">Новая сессия</string>
-    <string name="work_finished_message">Рабочая сессия завершена</string>
+    <string name="work_finished_message">Рейс завершен</string>
 
     <string name="statistics_title">Статистика</string>
     <string name="period_7_days">7 дней</string>
@@ -105,7 +123,7 @@
     <string name="no_active_transport">Нет активного транспорта</string>
     <string name="no_active_transport_detail">Сейчас на этом маршруте нет активного транспорта.</string>
     <string name="routes_loading">Загрузка маршрутов…</string>
-    <string name="routes_load_error">Не удалось загрузить маршруты. Проверьте соединение.</string>
+    <string name="routes_load_error">Не удалось загрузить маршруты. Попробуйте ещё раз.</string>
     <string name="route_ready">Маршрут доступен</string>
     <string name="route_path_unavailable">Путь маршрута пока недоступен</string>
     <string name="retry">Повторить</string>
@@ -122,15 +140,10 @@
     <string name="saving">Сохранение…</string>
     <string name="cancel">Отмена</string>
     <string name="ok">ОК</string>
-    <string name="verified">Подтверждён</string>
-    <string name="not_verified">Не подтверждён</string>
-    <string name="driver_pending_approval">Профиль ожидает подтверждения администрацией. Рабочая сессия и передача геопозиции пока недоступны.</string>
-    <string name="notifications_info">Настройки уведомлений будут доступны в следующей версии MVP.</string>
     <string name="help_info">Если карта или данные не загружаются, проверьте интернет и нажмите «Повторить».</string>
     <string name="about_info">Safar — приложение для отслеживания городского транспорта.</string>
-    <string name="driver_verification_info">Статус подтверждения берётся из профиля водителя в Supabase.</string>
     <string name="statistics_empty_title">Недостаточно данных</string>
-    <string name="statistics_empty_subtitle">Завершите рабочую сессию, чтобы появилась статистика.</string>
+    <string name="statistics_empty_subtitle">Завершите рабочий рейс, чтобы появилась статистика.</string>
     <string name="statistics_sessions_count">Рабочих сессий: %1$d</string>
     <string name="favorites_load_more">Загрузить ещё</string>
     <string name="statistics_load_more">Загрузить ещё сессии</string>
@@ -148,7 +161,6 @@
     <string name="background_location_later">Позже</string>
     <string name="background_location_needed">Разрешите геолокацию «Всегда» для фонового отслеживания</string>
     <string name="open_settings">Открыть настройки</string>
-    <string name="notifications_enabled">Уведомления включены.</string>
     <string name="notifications_denied">Уведомления выключены. Их можно включить в настройках Android.</string>
     <!-- Vehicle info on the passenger map -->
     <string name="vehicle_info_title">Маршрутка %1$s</string>
@@ -164,7 +176,4 @@
     <!-- Login -->
     <string name="auth_mode_register">Регистрация</string>
     <string name="auth_mode_login">Вход</string>
-    <string name="login_subtitle">Введите данные, с которыми вы регистрировались</string>
-    <string name="login_button">Войти</string>
-    <string name="login_in_progress">Вход…</string>
 </resources>

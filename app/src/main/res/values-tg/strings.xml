@@ -14,7 +14,9 @@
     <string name="driver_role_subtitle">Ҷойгиршавии худро фиристед ва ба мусофирон кӯмак кунед</string>
     <string name="passenger_registration_title">Бақайдгирии мусофир</string>
     <string name="driver_registration_title">Бақайдгирии ронанда</string>
+    <string name="login_title">Воридшавӣ ба Safar</string>
     <string name="registration_subtitle">Барои идома маълумоти худро ворид кунед</string>
+    <string name="login_subtitle">Маълумоти ҳангоми бақайдгирӣ истифодашударо ворид кунед</string>
     <string name="name_label">Ном</string>
     <string name="phone_label">Рақами телефон</string>
     <string name="vehicle_identifier_label">Рақами нақлиёт</string>
@@ -22,6 +24,11 @@
     <string name="complete_required_fields">Ҳамаи майдонҳои ҳатмиро пур кунед</string>
     <string name="registration_failed">Бақайдгирӣ иҷро нашуд. Пайвасти интернетро санҷед ва дубора кӯшиш кунед.</string>
     <string name="registration_in_progress">Бақайдгирӣ...</string>
+    <string name="register_button">Бақайдгирӣ</string>
+    <string name="login_button">Даромадан</string>
+    <string name="login_in_progress">Даромада истодааст...</string>
+    <string name="switch_to_login">Аллакай профил доред? Дароед</string>
+    <string name="switch_to_registration">Профил надоред? Бақайдгирӣ кунед</string>
 
     <string name="nav_map">Харита</string>
     <string name="nav_favorites">Интихобшуда</string>
@@ -29,6 +36,7 @@
     <string name="nav_home">Асосӣ</string>
     <string name="nav_statistics">Омор</string>
     <string name="route_search_hint">Ҷустуҷӯи масир (масалан, 15)</string>
+    <string name="route_picker_search_hint">Ҷустуҷӯи масирҳо</string>
     <string name="current_location">Ҷойгиршавии шумо</string>
     <string name="selected_route_label">Масири %1$s</string>
     <string name="nearest_transport">Нақлиёти наздиктарин</string>
@@ -36,6 +44,7 @@
     <string name="route_picker_title">Интихоби масир</string>
     <string name="recent_routes">Охиринҳо</string>
     <string name="all_routes">Ҳамаи масирҳо</string>
+    <string name="route_vehicle_count">Шумораи маршруткаҳо: %1$d</string>
 
     <string name="favorites_title">Интихобшуда</string>
     <string name="favorites_subtitle">Нақлиёти дӯстдоштаи шумо барои дастрасии зуд</string>
@@ -50,13 +59,22 @@
     <string name="edit_profile">Таҳрири маълумот</string>
     <string name="notifications">Огоҳиномаҳо</string>
     <string name="language_label">Забон</string>
+    <string name="theme_label">Мавзуъ</string>
+    <string name="theme_light">Равшан</string>
+    <string name="theme_dark">Торик</string>
+    <string name="theme_selection_title">Интихоби мавзуъ</string>
+    <string name="notifications_enabled">Фаъол</string>
+    <string name="notifications_disabled">Хомӯш</string>
+    <string name="notification_permission_title">Огоҳиномаҳоро иҷозат диҳед</string>
+    <string name="notification_permission_message">Барои нишон додани огоҳиномаҳо Android бояд иҷозат диҳад. Шумо метавонед иҷозатро дар танзимоти барнома фаъол кунед.</string>
+    <string name="favorite_vehicle_active">Фаъол</string>
+    <string name="favorite_vehicle_inactive">Ғайрифаъол</string>
     <string name="help">Кӯмак</string>
     <string name="about_app">Дар бораи барнома</string>
     <string name="logout">Баромадан</string>
     <string name="vehicle_label">Нақлиёт</string>
     <string name="route_label">Масир</string>
     <string name="driver_route_label">Рақами масир</string>
-    <string name="driver_verification">Санҷиши ронанда</string>
     <string name="coming_later">Баъдтар</string>
 
     <string name="driver_home_title">Кабинети ронанда</string>
@@ -65,10 +83,10 @@
     <string name="driver_routes_empty">Ҳоло масири дастрас нест</string>
     <string name="driver_route_locked">Дар вақти сессияи ҷорӣ масирро иваз кардан мумкин нест</string>
     <string name="driver_home_subtitle">Сессияи кориро идора кунед</string>
-    <string name="work_not_started">Барои кор омода</string>
-    <string name="work_active">Кор идома дорад</string>
+    <string name="work_not_started">Ба рейс омода</string>
+    <string name="work_active">Рейс идома дорад</string>
     <string name="work_paused">Танаффус</string>
-    <string name="work_finished">Сессия анҷом ёфт</string>
+    <string name="work_finished">Рейс анҷом ёфт</string>
     <string name="work_session_label">Сессияи ҷорӣ</string>
     <string name="work_distance">Масофа</string>
     <string name="work_route">Масир</string>
@@ -78,7 +96,7 @@
     <string name="continue_work">Идома</string>
     <string name="finish_work">Анҷом додан</string>
     <string name="start_new_work">Сессияи нав</string>
-    <string name="work_finished_message">Сессияи корӣ анҷом ёфт</string>
+    <string name="work_finished_message">Рейс анҷом ёфт</string>
 
     <string name="statistics_title">Омор</string>
     <string name="period_7_days">7 рӯз</string>
@@ -101,7 +119,7 @@
     <string name="no_active_transport">Нақлиёти фаъол нест</string>
     <string name="no_active_transport_detail">Ҳоло дар ин масир нақлиёти фаъол нест.</string>
     <string name="routes_loading">Боркунии масирҳо…</string>
-    <string name="routes_load_error">Масирҳоро бор кардан нашуд. Пайвастшавиро санҷед.</string>
+    <string name="routes_load_error">Масирҳоро бор кардан нашуд. Лутфан аз нав кӯшиш кунед.</string>
     <string name="route_ready">Масир дастрас аст</string>
     <string name="route_path_unavailable">Роҳи масир ҳоло дастрас нест</string>
     <string name="retry">Аз нав кӯшиш кардан</string>
@@ -118,15 +136,10 @@
     <string name="saving">Нигоҳдорӣ…</string>
     <string name="cancel">Бекор кардан</string>
     <string name="ok">Хуб</string>
-    <string name="verified">Тасдиқшуда</string>
-    <string name="not_verified">Тасдиқ нашудааст</string>
-    <string name="driver_pending_approval">Профили шумо тасдиқи маъмурро интизор аст. Ҳоло оғози сессия ва ирсоли макон дастрас нест.</string>
-    <string name="notifications_info">Танзимоти огоҳиномаҳо дар версияи минбаъдаи MVP дастрас мешаванд.</string>
     <string name="help_info">Агар харита ё маълумот бор нашавад, пайвастшавиро санҷед ва «Аз нав кӯшиш кардан»-ро пахш кунед.</string>
     <string name="about_info">Safar — барнома барои пайгирии нақлиёти шаҳрӣ.</string>
-    <string name="driver_verification_info">Ҳолати тасдиқ аз профили ронанда дар Supabase гирифта мешавад.</string>
     <string name="statistics_empty_title">Маълумот кофӣ нест</string>
-    <string name="statistics_empty_subtitle">Барои дидани омор як сессияи кориро анҷом диҳед.</string>
+    <string name="statistics_empty_subtitle">Барои дидани омор як рейсро анҷом диҳед.</string>
     <string name="statistics_sessions_count">Сессияҳои корӣ: %1$d</string>
     <string name="favorites_load_more">Бештар бор кунед</string>
     <string name="statistics_load_more">Сессияҳои бештарро бор кунед</string>
@@ -148,7 +161,6 @@
     <string name="background_location_later">Баъдтар</string>
     <string name="background_location_needed">Барои пайгирӣ дар замина геолокатсияро «Ҳамеша» иҷозат диҳед</string>
     <string name="open_settings">Кушодани танзимот</string>
-    <string name="notifications_enabled">Огоҳиномаҳо фаъоланд.</string>
     <string name="notifications_denied">Огоҳиномаҳо хомӯшанд. Онҳоро дар танзимоти Android фаъол кардан мумкин аст.</string>
     <!-- Vehicle info on the passenger map -->
     <string name="vehicle_info_title">Маршрутка %1$s</string>
@@ -164,7 +176,4 @@
     <!-- Login -->
     <string name="auth_mode_register">Бақайдгирӣ</string>
     <string name="auth_mode_login">Воридшавӣ</string>
-    <string name="login_subtitle">Маълумотеро, ки бо он ба қайд гирифта шудаед, ворид кунед</string>
-    <string name="login_button">Ворид шудан</string>
-    <string name="login_in_progress">Ворид шуда истодааст…</string>
 </resources>

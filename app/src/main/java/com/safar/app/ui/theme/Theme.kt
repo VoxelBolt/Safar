@@ -12,9 +12,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import android.app.Activity
+import android.content.Context
 
 val LocalSafarDarkMode = compositionLocalOf { false }
 val LocalSetSafarDarkMode = compositionLocalOf<(Boolean) -> Unit> { {} }
@@ -41,7 +43,13 @@ private val SafarDarkColors = darkColorScheme(
 @Suppress("DEPRECATION")
 @Composable
 fun SafarTheme(content: @Composable () -> Unit) {
-    var darkMode by remember { mutableStateOf(false) }
+    val appContext = LocalContext.current.applicationContext
+    val preferences = remember(appContext) {
+        appContext.getSharedPreferences("safar_profile_settings", Context.MODE_PRIVATE)
+    }
+    var darkMode by remember(preferences) {
+        mutableStateOf(preferences.getBoolean("dark_mode", false))
+    }
     val view = LocalView.current
     androidx.compose.runtime.SideEffect {
         val activity = view.context.findSafarActivity()
@@ -60,7 +68,10 @@ fun SafarTheme(content: @Composable () -> Unit) {
     }
     CompositionLocalProvider(
         LocalSafarDarkMode provides darkMode,
-        LocalSetSafarDarkMode provides { darkMode = it },
+        LocalSetSafarDarkMode provides { enabled ->
+            darkMode = enabled
+            preferences.edit().putBoolean("dark_mode", enabled).apply()
+        },
     ) {
         MaterialTheme(
             colorScheme = if (darkMode) SafarDarkColors else SafarLightColors,

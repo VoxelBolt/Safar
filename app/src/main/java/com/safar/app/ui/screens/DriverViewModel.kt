@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import com.safar.app.data.realtime.RealtimeTransport
 import com.safar.app.data.realtime.RealtimeRetryPolicy
 import com.safar.app.data.location.DriverLocationService
+import com.safar.app.data.location.GpsDiagnosticLog
+import com.safar.app.data.location.LocationSample
 import com.safar.app.di.AppContainer
 import com.safar.app.domain.model.PassengerLocation
 import com.safar.app.domain.model.Driver
@@ -15,6 +17,7 @@ import com.safar.app.domain.model.Route
 import com.safar.app.domain.model.WorkSession
 import com.safar.app.domain.model.WorkSessionStatus
 import com.safar.app.domain.model.Vehicle
+import com.safar.app.domain.model.GeoPoint
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -41,6 +44,13 @@ data class DriverUiState(
     val workSession: WorkSession? = null,
     val passengerLocations: List<PassengerLocation> = emptyList(),
     val activeVehicles: List<Vehicle> = emptyList(),
+    val ownDisplayLocation: GeoPoint? = null,
+    val ownDisplayLocationAccuracyMeters: Double? = null,
+    val ownDisplayRawSampleId: String? = null,
+    val ownDisplayFilterDecisionId: String? = null,
+    val ownDisplayFilterInstanceId: String? = null,
+    val ownDisplayFilterKind: String? = null,
+    val ownDisplayCoordinateSourceSampleId: String? = null,
     val loading: Boolean = false,
     val actionInProgress: Boolean = false,
     val error: String? = null,
@@ -63,6 +73,31 @@ class DriverViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _uiState = MutableStateFlow(DriverUiState())
     val uiState: StateFlow<DriverUiState> = _uiState.asStateFlow()
+
+    /** Update the driver's local blue-dot state and log the originating filter decision when available. */
+    fun updateOwnDisplayLocation(point: GeoPoint?, accuracyMeters: Double? = null, sample: LocationSample? = null) {
+        val receivedElapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+        _uiState.value = _uiState.value.copy(
+            ownDisplayLocation = point,
+            ownDisplayLocationAccuracyMeters = accuracyMeters,
+            ownDisplayRawSampleId = sample?.diagnosticInputSampleId,
+            ownDisplayFilterDecisionId = sample?.diagnosticFilterDecisionId,
+            ownDisplayFilterInstanceId = sample?.diagnosticFilterInstanceId,
+            ownDisplayFilterKind = sample?.diagnosticFilterKind,
+            ownDisplayCoordinateSourceSampleId = sample?.diagnosticCoordinateSourceSampleId,
+        )
+        val updatedElapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+        if (point != null) {
+            GpsDiagnosticLog.recordViewModelUpdate(
+                getApplication(), "driver", point, sample,
+                receivedElapsedRealtimeNanos, updatedElapsedRealtimeNanos,
+            )
+        }
+    }
+
+    fun updateOwnDisplayLocationAccuracy(accuracyMeters: Double?) {
+        _uiState.value = _uiState.value.copy(ownDisplayLocationAccuracyMeters = accuracyMeters)
+    }
 
     private var realtimeJob: Job? = null
     private var staleSweepJob: Job? = null
@@ -105,11 +140,11 @@ class DriverViewModel(application: Application) : AndroidViewModel(application) 
                     error = null,
                 )
                 startSessionDistancePolling(session)
-                if (driver?.verified == true) selected?.let {
+                if (driver != null) selected?.let {
                     switchPassengerRealtime(it.id)
                     startVehiclePolling(it.id)
                 }
-                if (driver?.routeId != null && driver.verified) {
+                if (driver?.routeId != null) {
                     // Work Session and GPS tracking are independent systems. Restore
                     // the location foreground service whenever a routed driver is loaded.
                     runCatching { DriverLocationService.start(getApplication(), driver.userId, driver.routeId) }
@@ -124,8 +159,8 @@ class DriverViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectRoute(route: Route) {
         val ui = _uiState.value
-        if (ui.driver?.verified != true) {
-            _uiState.value = ui.copy(error = "Профиль водителя ожидает подтверждения")
+        if (ui.driver == null) {
+            _uiState.value = ui.copy(error = "Сначала зарегистрируйтесь как водитель")
             return
         }
         if (ui.actionInProgress || ui.workSession?.status == WorkSessionStatus.ACTIVE || ui.workSession?.status == WorkSessionStatus.PAUSED) return
@@ -318,8 +353,8 @@ class DriverViewModel(application: Application) : AndroidViewModel(application) 
     fun startWork() {
         val ui = _uiState.value
         if (ui.actionInProgress) return
-        if (ui.driver?.verified != true) {
-            _uiState.value = ui.copy(error = "Профиль водителя ожидает подтверждения")
+        if (ui.driver == null) {
+            _uiState.value = ui.copy(error = "Сначала зарегистрируйтесь как водитель")
             return
         }
         if (ui.selectedRoute == null) { _uiState.value = ui.copy(error = "Сначала выберите маршрут"); return }
@@ -349,8 +384,8 @@ class DriverViewModel(application: Application) : AndroidViewModel(application) 
     fun pauseWork() = changeSession { id -> workSessionRepository.pause(id) }
 
     fun resumeWork() {
-        if (_uiState.value.driver?.verified != true) {
-            _uiState.value = _uiState.value.copy(error = "Профиль водителя ожидает подтверждения")
+        if (_uiState.value.driver == null) {
+            _uiState.value = _uiState.value.copy(error = "Сначала зарегистрируйтесь как водитель")
             return
         }
         val session = _uiState.value.workSession
@@ -375,8 +410,8 @@ class DriverViewModel(application: Application) : AndroidViewModel(application) 
     private fun changeSession(action: suspend (String) -> WorkSession) {
         val session = _uiState.value.workSession
         if (_uiState.value.actionInProgress) return
-        if (_uiState.value.driver?.verified != true) {
-            _uiState.value = _uiState.value.copy(error = "Профиль водителя ожидает подтверждения")
+        if (_uiState.value.driver == null) {
+            _uiState.value = _uiState.value.copy(error = "Сначала зарегистрируйтесь как водитель")
             return
         }
         if (session == null) { _uiState.value = _uiState.value.copy(error = "Текущей рабочей сессии нет"); return }
@@ -415,7 +450,7 @@ class DriverViewModel(application: Application) : AndroidViewModel(application) 
      * session row while it is active so the distance card follows that authoritative total. */
     private fun startSessionDistancePolling(session: WorkSession?) {
         sessionDistancePollingJob?.cancel()
-        if (session?.status != WorkSessionStatus.ACTIVE || _uiState.value.driver?.verified != true) return
+        if (session?.status != WorkSessionStatus.ACTIVE || _uiState.value.driver == null) return
         val sessionId = session.id
         sessionDistancePollingJob = viewModelScope.launch {
             while (isActive && _uiState.value.workSession?.id == sessionId &&
@@ -454,7 +489,7 @@ class DriverViewModel(application: Application) : AndroidViewModel(application) 
         const val REALTIME_SDK_RECOVERY_GRACE_MS = 20_000L
         const val REALTIME_STABLE_RESET_MS = 120_000L
         const val PASSENGER_STALE_SWEEP_INTERVAL_MS = 5_000L
-        const val VEHICLE_POLL_INTERVAL_MS = 10_000L
+        const val VEHICLE_POLL_INTERVAL_MS = 15_000L
         const val BACKEND_TIMEOUT_MS = 20_000L
     }
 }

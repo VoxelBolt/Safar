@@ -18,12 +18,16 @@ import io.github.jan.supabase.postgrest.from
 import io.github.jan.supabase.postgrest.postgrest
 import io.github.jan.supabase.postgrest.query.Columns
 import io.github.jan.supabase.postgrest.query.Order
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.put
 import java.time.Instant
 import java.time.OffsetDateTime
 import io.github.jan.supabase.SupabaseClient
+
+@Serializable
+private data class VehicleIdentityDto(val identifier: String)
 
 class SupabaseSafarApi(
     private val client: SupabaseClient = SupabaseClientProvider.client,
@@ -63,8 +67,10 @@ class SupabaseSafarApi(
     }
 
     override suspend fun registerPassenger(name: String, phone: String): User {
-        ensureAnonymousSession()
-        val authUserId = requireNotNull(client.auth.currentUserOrNull()?.id)
+        val authUserId = registrationSessionFor(
+            role = UserRole.PASSENGER,
+            phone = phone,
+        )
         return client.postgrest.rpc(
             "register_passenger",
             buildJsonObject {
@@ -82,34 +88,64 @@ class SupabaseSafarApi(
     }
 
     override suspend fun loginPassenger(name: String, phone: String): User {
-        ensureAnonymousSession()
-        val authUserId = requireNotNull(client.auth.currentUserOrNull()?.id)
-        return client.postgrest.rpc(
-            "login_passenger",
-            buildJsonObject {
-                put("p_name", name)
-                put("p_phone", phone)
-            },
-        ).decodeAs<UserDto>().toDomain().also { user ->
+        val (authUserId, user) = loginWithProfileConflictRecovery {
+            client.postgrest.rpc(
+                "login_passenger",
+                buildJsonObject {
+                    put("p_name", name)
+                    put("p_phone", phone)
+                },
+            ).decodeAs<UserDto>().toDomain()
+        }
+        return user.also {
             check(user.id == authUserId) { "Passenger login returned an unexpected user id." }
             check(user.role == UserRole.PASSENGER) { "Passenger login returned an unexpected role." }
         }
     }
 
-    override suspend fun loginDriver(name: String, phone: String, vehicleIdentifier: String): User {
-        ensureAnonymousSession()
-        val authUserId = requireNotNull(client.auth.currentUserOrNull()?.id)
-        return client.postgrest.rpc(
-            "login_driver",
-            buildJsonObject {
-                put("p_name", name)
-                put("p_phone", phone)
-                put("p_vehicle_identifier", vehicleIdentifier)
-            },
-        ).decodeAs<UserDto>().toDomain().also { user ->
-            check(user.id == authUserId) { "Driver login returned an unexpected user id." }
-            check(user.role == UserRole.DRIVER) { "Driver login returned an unexpected role." }
+    override suspend fun loginDriver(phone: String, vehicleIdentifier: String): User {
+        val (authUserId, user) = loginWithProfileConflictRecovery {
+            client.postgrest.rpc(
+                "login_driver_by_identifiers",
+                buildJsonObject {
+                    put("p_phone", phone)
+                    put("p_vehicle_identifier", vehicleIdentifier)
+                },
+            ).decodeAs<UserDto>().toDomain()
         }
+        return user.also {
+            check(it.id == authUserId) { "Driver login returned an unexpected user id." }
+            check(it.role == UserRole.DRIVER) { "Driver login returned an unexpected role." }
+        }
+    }
+
+    /**
+     * Each device starts with an anonymous Supabase identity. If that identity
+     * already owns a different local profile, login's profile rebind is rejected
+     * by the database. In that one case rotate the anonymous identity and retry
+     * once; invalid credentials still return the original field-specific error.
+     */
+    private suspend fun loginWithProfileConflictRecovery(
+        operation: suspend () -> User,
+    ): Pair<String, User> {
+        ensureAnonymousSession()
+        var authUserId = requireNotNull(client.auth.currentUserOrNull()?.id)
+        val user = try {
+            operation()
+        } catch (error: Exception) {
+            val chain = generateSequence(error as Throwable?) { it.cause }
+                .take(6)
+                .mapNotNull { it.message }
+                .joinToString(" ")
+                .lowercase()
+            if ("safar_session_has_profile" !in chain) throw error
+
+            client.auth.signOut()
+            ensureAnonymousSession()
+            authUserId = requireNotNull(client.auth.currentUserOrNull()?.id)
+            operation()
+        }
+        return authUserId to user
     }
 
     override suspend fun registerDriver(
@@ -118,8 +154,11 @@ class SupabaseSafarApi(
         vehicleIdentifier: String,
         routeId: String,
     ): DriverApplication {
-        ensureAnonymousSession()
-        val authUserId = requireNotNull(client.auth.currentUserOrNull()?.id)
+        val authUserId = registrationSessionFor(
+            role = UserRole.DRIVER,
+            phone = phone,
+            vehicleIdentifier = vehicleIdentifier,
+        )
         return client.postgrest.rpc(
             "register_driver",
             buildJsonObject {
@@ -137,6 +176,58 @@ class SupabaseSafarApi(
         } ?: error("Driver registration returned no unique application.")
     }
 
+    /** Reuse a device's anonymous account only when the entered identity points
+     * to its existing profile; otherwise start a fresh account for registration. */
+    private suspend fun registrationSessionFor(
+        role: UserRole,
+        phone: String,
+        vehicleIdentifier: String? = null,
+    ): String {
+        ensureAnonymousSession()
+        var authUserId = requireNotNull(client.auth.currentUserOrNull()?.id)
+        val existing = client.from("users")
+            .select {
+                filter { eq("id", authUserId) }
+            }
+            .decodeSingleOrNull<UserDto>()
+
+        val existingIdentityMatches = when {
+            existing == null || existing.role != role.name -> false
+            role == UserRole.PASSENGER -> existing.phone.trim() == phone.trim()
+            role == UserRole.DRIVER -> {
+                val phoneMatches = existing.phone.trim() == phone.trim()
+                val vehicleMatches = !phoneMatches && vehicleIdentifier != null && runCatching {
+                    val driver = client.from("drivers")
+                        .select {
+                            filter { eq("user_id", authUserId) }
+                        }
+                        .decodeSingleOrNull<DriverDto>()
+                    val storedIdentifier = driver?.let { currentDriver ->
+                        client.from("vehicles")
+                            .select(Columns.list("identifier")) {
+                                filter { eq("id", currentDriver.vehicleId) }
+                            }
+                            .decodeSingleOrNull<VehicleIdentityDto>()
+                            ?.identifier
+                    }
+                    storedIdentifier?.trim()?.equals(vehicleIdentifier.trim(), ignoreCase = true) == true
+                }.getOrDefault(false)
+                phoneMatches || vehicleMatches
+            }
+            else -> false
+        }
+
+        // The anonymous Supabase ID persists on this device. Reuse it only
+        // when at least one account identity field points to the same profile;
+        // otherwise a previous test profile would reject a genuinely new one.
+        if (existing != null && !existingIdentityMatches) {
+            client.auth.signOut()
+            ensureAnonymousSession()
+            authUserId = requireNotNull(client.auth.currentUserOrNull()?.id)
+        }
+        return authUserId
+    }
+
     override suspend fun assignDriverRoute(routeId: String): Driver {
         ensureAnonymousSession()
         val authUserId = requireNotNull(client.auth.currentUserOrNull()?.id)
@@ -151,7 +242,8 @@ class SupabaseSafarApi(
     }
 
     override suspend fun getRoutes(): List<Route> {
-        ensureAnonymousSession()
+        // Route numbers and route geometry are public catalogue data. Reading
+        // them must work before registration, without creating an Auth user.
         return client.from("routes")
             .select()
             .decodeList<RouteDto>()

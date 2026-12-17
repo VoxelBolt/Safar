@@ -123,7 +123,27 @@ class FavoriteViewModel : ViewModel() {
         if (vehicleId in _uiState.value.favoriteToggleInProgress) return
 
         val favorite = isFavorite(vehicleId)
+        val current = _uiState.value
+        val updatedFavoriteIds = current.favoriteIds.toMutableSet().apply {
+            if (favorite) remove(vehicleId) else add(vehicleId)
+        }
+        val updatedVehicles = if (favorite) {
+            current.vehicles.filterNot { it.id == vehicleId }
+        } else {
+            (current.vehicles + vehicle).distinctBy { it.id }
+        }
+        favoriteVehicleIds = if (favorite) {
+            favoriteVehicleIds.filterNot { it == vehicleId }
+        } else {
+            (favoriteVehicleIds + vehicleId).distinct()
+        }
+        if (favorite && current.vehicles.any { it.id == vehicleId }) {
+            nextOffset = (nextOffset - 1).coerceAtLeast(0)
+        }
         _uiState.value = _uiState.value.copy(
+            favoriteIds = updatedFavoriteIds,
+            vehicles = updatedVehicles,
+            hasMore = nextOffset < favoriteVehicleIds.size,
             favoriteToggleInProgress = _uiState.value.favoriteToggleInProgress + vehicleId,
             error = null,
         )
@@ -135,22 +155,33 @@ class FavoriteViewModel : ViewModel() {
                 } else {
                     favoriteRepository.addFavorite(vehicleId)
                 }
-                val ids = _uiState.value.favoriteIds.toMutableSet()
-                if (favorite) ids.remove(vehicleId) else ids.add(vehicleId)
-
                 _uiState.value = _uiState.value.copy(
-                    favoriteIds = ids,
-                    vehicles = if (favorite) _uiState.value.vehicles.filterNot { it.id == vehicleId }
-                    else (_uiState.value.vehicles + vehicle).distinctBy { it.id },
                     favoriteToggleInProgress = _uiState.value.favoriteToggleInProgress - vehicleId,
                     error = null,
                 )
-                // Reset the cursor after mutations so offset/page boundaries remain aligned.
-                load()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
+                val rollbackIds = _uiState.value.favoriteIds.toMutableSet().apply {
+                    if (favorite) add(vehicleId) else remove(vehicleId)
+                }
+                favoriteVehicleIds = if (favorite) {
+                    (favoriteVehicleIds + vehicleId).distinct()
+                } else {
+                    favoriteVehicleIds.filterNot { it == vehicleId }
+                }
+                if (favorite && current.vehicles.any { it.id == vehicleId }) {
+                    nextOffset += 1
+                }
+                val rollbackVehicles = if (favorite) {
+                    (_uiState.value.vehicles + vehicle).distinctBy { it.id }
+                } else {
+                    _uiState.value.vehicles.filterNot { it.id == vehicleId }
+                }
                 _uiState.value = _uiState.value.copy(
+                    favoriteIds = rollbackIds,
+                    vehicles = rollbackVehicles,
+                    hasMore = nextOffset < favoriteVehicleIds.size,
                     favoriteToggleInProgress = _uiState.value.favoriteToggleInProgress - vehicleId,
                     error = error.userMessage(),
                 )
